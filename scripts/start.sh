@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SECONDS=0
+deadline=$((14 * 60))
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+fail() {
+    printf 'Startup failed after %ss: %s\n' "$SECONDS" "$*" >&2
+    exit 1
+}
+
+set -a
+source configs/default.env
+if [[ -n ${CONFIG_FILE:-} ]]; then
+    [[ -f $CONFIG_FILE ]] || fail "Config file not found: $CONFIG_FILE"
+    [[ $CONFIG_FILE == /* ]] || CONFIG_FILE=./$CONFIG_FILE
+    source "$CONFIG_FILE"
+fi
+set +a
+python=${PYTHON_BIN:-python3}
+
+case "$QUANT" in
+    awq|gptq) quant_args=(--quantization "$QUANT") ;;
+    none) quant_args=() ;;
+    *) fail 'QUANT must be awq, gptq, or none.' ;;
+esac
+case "${ENABLE_PREFIX_CACHING,,}" in
+    1|true|yes|on) prefix_flag=--enable-prefix-caching ;;
+    0|false|no|off) prefix_flag=--disable-prefix-caching ;;
+    *) fail 'ENABLE_PREFIX_CACHING must be true or false.' ;;
+esac
+[[ $REPLICA_COUNT == 1 || $REPLICA_COUNT == 2 ]] || fail 'REPLICA_COUNT must be 1 or 2.'
+[[ $START_FOREGROUND == 0 || $START_FOREGROUND == 1 ]] || fail 'START_FOREGROUND must be 0 or 1.'
+read -r -a gpu_devices <<< "${GPU_DEVICES//,/ }"
+((${#gpu_devices[@]} >= REPLICA_COUNT)) || fail 'GPU_DEVICES must list a device for each replica.'
+if ((REPLICA_COUNT == 2)); then
+    [[ ${gpu_devices[0]} != "${gpu_devices[1]}" ]] || fail 'Replicas must use distinct GPU devices.'
+fi
+
+read -r -a ports <<< "${PORTS//,/ }"
+[[ ${#ports[@]} -eq 3 ]] || fail 'PORTS must list the router, replica 0, and replica 1 ports.'
+for port in "${ports[@]}"; do
+    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port <= 65535)) || fail "Invalid port: $port"
+done
+[[ ${ports[0]} != "${ports[1]}" && ${ports[0]} != "${ports[2]}" && ${ports[1]} != "${ports[2]}" ]] || fail 'PORTS must be distinct.'
+if ((REPLICA_COUNT == 1)); then
+    [[ -z $EAGLE3_REPLICAS ]] || fail 'The single-replica launch requires EAGLE3_REPLICAS to be empty.'
+    service_ports=("${ports[0]}")
+else
+    service_ports=("${ports[1]}" "${ports[2]}" "${ports[0]}")
+fi
+
+read -r -a eagle_replicas <<< "${EAGLE3_REPLICAS//,/ }"
+eagle_enabled=(0 0)
+speculative_args=()
+if ((${#eagle_replicas[@]})); then
+    [[ -d $EAGLE3_PATH ]] || fail 'Set EAGLE3_PATH to the local draft checkpoint directory.'
+    [[ $EAGLE3_TOKENS =~ ^[1-9][0-9]*$ ]] || fail 'EAGLE3_TOKENS must be a positive integer.'
+    for id in "${eagle_replicas[@]}"; do
+        [[ $id == 0 || $id == 1 ]] || fail "Invalid EAGLE3 replica ID: $id"
+        eagle_enabled[id]=1
+    done
+    spec_json=$("$python" -c 'import json, sys; print(json.dumps({"method": "eagle3", "model": sys.argv[1], "num_speculative_tokens": int(sys.argv[2])}))' \
+        "$EAGLE3_PATH" "$EAGLE3_TOKENS") || fail 'Could not build the EAGLE3 configuration.'
+    speculative_args=(--speculative-config "$spec_json")
+fi
+
+mkdir -p logs "$START_LOG_DIR"
+# Keep the lock in the server processes so a second launch cannot overwrite live logs.
+exec 9>logs/.start.lock
+flock -n 9 || fail 'This checkout already has a startup or server process running.'
+"$python" - "${service_ports[@]}" <<'PY' || fail 'The configured loopback ports must be available.'
+import socket
+import sys
+
+for port in map(int, sys.argv[1:]):
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind(("127.0.0.1", port))
+        except OSError as exc:
+            sys.exit(f"Port {port}: {exc}")
+PY
+
+pids=()
+replica_logs=()
+stage_pid=
+cleanup_services=1
+finish() {
+    local status=$? pid log
+    if ((cleanup_services)); then
+        local groups=(${stage_pid:+"$stage_pid"} "${pids[@]}")
+        for pid in "${groups[@]}"; do
+            kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+        done
+        for pid in "${groups[@]}"; do
+            kill -0 -- "-$pid" 2>/dev/null && sleep 1
+            kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        done
+    fi
+    for log in "${replica_logs[@]}"; do
+        printf '\n%s\n' "$log"
+        grep -Ei '(GPU KV cache size|Available KV cache memory|Maximum concurrency)' "$log" || printf 'GPU KV cache size line unavailable\n'
+        grep -Ei 'Using .*(attention|triton|flashinfer|flashmla|xformers|torch_sdpa).*backend|Selected .*attention backend|Using AttentionBackendEnum' "$log" \
+            || printf 'Attention backend line unavailable\n'
+    done
+    return "$status"
+}
+trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+run_startup_stage() {
+    local name=$1 stdout_log=$2 stderr_log=$3 status=0 remaining=$((deadline - SECONDS))
+    shift 3
+    ((remaining > 0)) || fail "The 14-minute startup deadline expired before $name."
+    if [[ $stdout_log == "$stderr_log" ]]; then
+        setsid timeout --kill-after=1s "${remaining}s" "$@" </dev/null 9>&- >"$stdout_log" 2>&1 &
+    else
+        setsid timeout --kill-after=1s "${remaining}s" "$@" </dev/null 9>&- >"$stdout_log" 2>"$stderr_log" &
+    fi
+    stage_pid=$!
+    wait "$stage_pid" || status=$?
+    case "$status" in
+        0) stage_pid= ;;
+        124|137) fail "The 14-minute startup deadline expired during $name." ;;
+        *) fail "$name exited with status $status. See $START_LOG_DIR." ;;
+    esac
+}
+
+pip_args=(--disable-pip-version-check "vllm==$VLLM_VERSION" 'aiohttp>=3.9' uvloop)
+if [[ -n $WHEELS_DIR && -d $WHEELS_DIR ]]; then
+    pip_args+=(--no-index --find-links "$WHEELS_DIR")
+    printf 'Installing from %s\n' "$WHEELS_DIR"
+else
+    printf 'Installing from package indexes\n'
+fi
+run_startup_stage 'package installation' "$START_LOG_DIR/install.log" "$START_LOG_DIR/install.log" \
+    "$python" -m pip install "${pip_args[@]}"
+
+checkpoint_args=("$QUANT")
+if [[ -n $MODEL_DIR ]]; then
+    checkpoint_args+=("$MODEL_DIR")
+fi
+run_startup_stage 'checkpoint preparation' "$START_LOG_DIR/checkpoint_path.txt" "$START_LOG_DIR/checkpoint.log" \
+    "$python" scripts/checkpoint.py "${checkpoint_args[@]}"
+IFS= read -r MODEL_DIR < "$START_LOG_DIR/checkpoint_path.txt" || fail 'Checkpoint path unavailable.'
+export MODEL_DIR
+
+for ((id = 0; id < REPLICA_COUNT; id++)); do
+    log="$START_LOG_DIR/replica_$id.log"
+    replica_logs+=("$log")
+    args=(--host 127.0.0.1 --port "${service_ports[id]}" --served-model-name qwen3-8b
+        --dtype half --tensor-parallel-size 1 --max-num-seqs "$MAX_NUM_SEQS"
+        --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-model-len "$MAX_MODEL_LEN"
+        --gpu-memory-utilization "$GPU_MEM_UTIL" --cpu-offload-gb "$CPU_OFFLOAD_GB"
+        --attention-backend "$ATTENTION_BACKEND" --enable-chunked-prefill
+        "$prefix_flag" "${quant_args[@]}")
+    if ((eagle_enabled[id])); then
+        args+=("${speculative_args[@]}")
+    fi
+    CUDA_VISIBLE_DEVICES=${gpu_devices[id]} setsid "$python" -u -m vllm.entrypoints.cli.main serve "$MODEL_DIR" \
+        "${args[@]}" </dev/null >"$log" 2>&1 &
+    pids+=("$!")
+done
+
+service_logs=("${replica_logs[@]}")
+if ((REPLICA_COUNT == 2)); then
+    BACKENDS="${BACKENDS:-http://127.0.0.1:${ports[1]},http://127.0.0.1:${ports[2]}}" \
+        CUDA_VISIBLE_DEVICES= setsid "$python" -u server/router.py --port "${ports[0]}" \
+        </dev/null >"$START_LOG_DIR/router.log" 2>&1 &
+    pids+=("$!")
+    service_logs+=("$START_LOG_DIR/router.log")
+fi
+
+healthy() {
+    local code
+    ((SECONDS < deadline)) || return 1
+    code=$(curl --noproxy '*' --silent --output /dev/null --write-out '%{http_code}' \
+        --max-time 1 "http://127.0.0.1:$1/health") && [[ $code == 2?? ]]
+}
+
+while ((SECONDS < deadline)); do
+    for i in "${!pids[@]}"; do
+        if ! kill -0 "${pids[i]}" 2>/dev/null; then
+            tail -n 20 "${service_logs[i]}" >&2 || true
+            fail "Service exited during startup. See ${service_logs[i]}."
+        fi
+    done
+    ready=1
+    for port in "${service_ports[@]}"; do
+        if ! healthy "$port"; then
+            ready=0
+            break
+        fi
+    done
+    if ((ready && SECONDS < deadline)); then
+        printf 'Stack ready in %ss at http://127.0.0.1:%s (service PIDs: %s)\n' \
+            "$SECONDS" "${ports[0]}" "${pids[*]}"
+        if ((START_FOREGROUND)); then
+            while true; do
+                for i in "${!pids[@]}"; do
+                    if ! kill -0 "${pids[i]}" 2>/dev/null; then
+                        status=0
+                        wait "${pids[i]}" || status=$?
+                        fail "Service exited with status $status. See ${service_logs[i]}."
+                    fi
+                done
+                sleep 1
+            done
+        fi
+        cleanup_services=0
+        exit 0
+    fi
+    ((SECONDS < deadline)) || break
+    sleep 1
+done
+fail "The 14-minute deadline expired waiting for /health. See $START_LOG_DIR."
