@@ -18,8 +18,8 @@ from server.router import first_token
 
 class H2DiagnosticsTests(unittest.TestCase):
     def test_independent_configs(self):
-        expected = [(16, 2048, ["S4", "S2"]), (32, 2048, ["S4"]), (32, 4096, ["S4"]),
-                    (32, 8192, ["S4"]), (16, 4096, ["S2"]), (16, 8192, ["S2"])]
+        expected = [(16, 2048, ["S4", "S2"]), (32, 2048, ["S4", "S2"]), (32, 4096, ["S4", "S2"]),
+                    (32, 8192, ["S4", "S2"]), (16, 4096, ["S2"]), (16, 8192, ["S2"])]
         for index, (sequences, batch, scenarios) in enumerate(expected):
             self.assertEqual(config_for(f"H2.{index}"), dict(max_num_seqs=sequences,
                              max_num_batched_tokens=batch, scenarios=scenarios))
