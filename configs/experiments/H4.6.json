@@ -1,0 +1,1 @@
+{"max_num_seqs":32,"max_num_batched_tokens":2048,"gpu_mem_util":0.9,"router_policy":"requests","max_num_active_seqs":10,"scenarios":["S2","S1","S4"]}

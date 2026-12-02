@@ -13,6 +13,9 @@ METRICS = {
     "request_queue_time_seconds", "request_prefill_time_seconds", "request_decode_time_seconds",
     "request_prefill_kv_computed_tokens", "request_num_preemptions", "time_to_first_token_seconds",
     "request_time_per_output_token_seconds", "e2e_request_latency_seconds",
+    "request_prompt_tokens", "request_generation_tokens", "prompt_tokens_cached",
+    "spec_decode_num_drafts", "spec_decode_num_draft_tokens", "spec_decode_num_accepted_tokens",
+    "spec_decode_num_accepted_tokens_per_pos",
 }
 LINE = re.compile(r"^vllm:([a-z_0-9]+)(\{.*?\})?\s+(\S+)")
 

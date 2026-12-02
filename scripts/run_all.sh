@@ -31,8 +31,8 @@ BASE_URL=${BASE_URL%/v1}
 PYTHON_BIN=${PYTHON_BIN:-python3}
 set +a
 case "$SCENARIOS" in
-    S3,S1,S2,S4|S3|S2|S4) ;;
-    *) fail 'Use the full scenario order or a single S3, S2, or S4 diagnostic.' ;;
+    S3,S1,S2,S4|S1|S2|S3|S4) ;;
+    *) fail 'Use the full scenario order or one of S1, S2, S3, or S4 for diagnostics.' ;;
 esac
 run_quality=${RUN_QUALITY:-1}
 [[ $run_quality == 0 || $run_quality == 1 ]] || fail 'RUN_QUALITY must be 0 or 1.'

@@ -26,6 +26,14 @@ from scripts.notebook_venv import ensure_venv
 
 ROOT = Path(__file__).resolve().parents[1]
 FULL = "S3,S1,S2,S4"
+SCENARIOS = tuple(FULL.split(","))
+EXPERIMENT_ENV = {
+    "gpu_mem_util": "GPU_MEM_UTIL",
+    "router_policy": "ROUTER_POLICY",
+    "long_prefill_token_threshold": "LONG_PREFILL_TOKEN_THRESHOLD",
+    "max_num_active_seqs": "MAX_NUM_ACTIVE_SEQS",
+    "ngram_tokens": "NGRAM_TOKENS",
+}
 PORTS = (8000, 8001, 8002)
 ROUTER = "http://127.0.0.1:8000"
 BACKENDS = tuple(f"http://127.0.0.1:{port}" for port in PORTS[1:])
@@ -55,10 +63,15 @@ def config_for(name):
     seq, batch = config["max_num_seqs"], config["max_num_batched_tokens"]
     if type(seq) is not int or type(batch) is not int or not 0 < seq <= batch <= 8192:
         raise ValueError(f"Invalid scheduler limits in {name}")
-    if not config["scenarios"] or set(config["scenarios"]) - {"S2", "S4"}:
+    if not config["scenarios"] or set(config["scenarios"]) - set(SCENARIOS):
         raise ValueError(f"Invalid screening scenarios in {name}")
     if "gpu_mem_util" in config and config["gpu_mem_util"] not in (0.90, 0.93, 0.95):
         raise ValueError(f"Unsupported GPU memory target in {name}")
+    if config.get("router_policy", "requests") not in ("requests", "tokens", "kv", "prefix", "hybrid"):
+        raise ValueError(f"Unsupported router policy in {name}")
+    for field, limit in (("long_prefill_token_threshold", batch), ("max_num_active_seqs", seq), ("ngram_tokens", 4)):
+        if field in config and (type(config[field]) is not int or not 0 < config[field] <= limit):
+            raise ValueError(f"Invalid {field} in {name}")
     return config
 
 
@@ -177,6 +190,15 @@ def profiled_launch(launch, config):
             raise RuntimeError(f"Replica {index} scheduler limits differ from the experiment.")
         if "gpu_mem_util" in config and args.get("gpu_memory_utilization") != config["gpu_mem_util"]:
             raise RuntimeError(f"Replica {index} memory target differs from the experiment.")
+        for option in ("long_prefill_token_threshold", "max_num_active_seqs"):
+            if option in config and args.get(option) != config[option]:
+                raise RuntimeError(f"Replica {index} did not apply {option}.")
+        if "ngram_tokens" in config:
+            proposed = args.get("speculative_config") or {}
+            expected = {"method": "ngram", "num_speculative_tokens": config["ngram_tokens"],
+                        "prompt_lookup_min": 2, "prompt_lookup_max": 4}
+            if any(proposed.get(key) != value for key, value in expected.items()):
+                raise RuntimeError(f"Replica {index} did not apply the requested n-gram configuration.")
         tokens = int(capacity[1].replace(",", ""))
         if tokens < args["max_model_len"]:
             raise RuntimeError(f"Replica {index} has insufficient KV capacity for the configured context.")
@@ -301,7 +323,8 @@ def experiment(name, output, scratch, scenario=None, full=False):
         keys = set(re.findall(r"(?m)^([A-Z_][A-Z_0-9]*)=", (ROOT / "configs/default.env").read_text()))
         env = {key: value for key, value in os.environ.items()
                if key not in keys | {"CONFIG_FILE", "PYTHON_BIN", "PYTHONPATH", "PYTHONHOME", "BASE_URL",
-                                     "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY"}}
+                                     "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY"}
+               and not key.startswith("ROUTER_")}
         env.update(HF_HOME=str(scratch / "hf-cache"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
                    PIP_CACHE_DIR=str(scratch / "pip-cache"), XDG_CACHE_HOME=str(scratch / "cache"),
                    VLLM_LOGGING_LEVEL="INFO",
@@ -311,17 +334,19 @@ def experiment(name, output, scratch, scenario=None, full=False):
                    START_FOREGROUND="1", START_LOG_DIR=str(launch), ROUTER_EVENT_LOG=str(launch / "router_events.jsonl"),
                    GPU_DEVICES=",".join(row[1] for row in initial), WHEELS_DIR="",
                    MAX_NUM_SEQS=str(config["max_num_seqs"]), MAX_NUM_BATCHED_TOKENS=str(config["max_num_batched_tokens"]))
-        if "gpu_mem_util" in config:
-            env["GPU_MEM_UTIL"] = str(config["gpu_mem_util"])
+        env.update({variable: str(config[field]) for field, variable in EXPERIMENT_ENV.items() if field in config})
         run_logged([python, "-m", "pip", "install", "wrapt", "pyarrow"], output / "dependencies.log", env, 240)
         started = time.monotonic()
         server = spawn(["bash", "scripts/start.sh"], launch / "startup.log", env)
         wait_for(lambda: get(ROUTER + "/health") is not None, server, 900, "Startup health deadline expired")
         ready = gpu_state()
+        policy = json.loads(get(ROUTER + "/stats")).get("policy")
+        if "router_policy" in config and policy != config["router_policy"]:
+            raise RuntimeError("Router did not apply the requested experimental policy.")
         write_json(launch / "ready.json", {"seconds_to_health": time.monotonic() - started, "gpus": ready,
-                                          "profiles": profiled_launch(launch, config)})
-        screening_h3 = "gpu_mem_util" in config
-        minimum_mib = 768 if screening_h3 else 512
+                                          "router_policy": policy, "profiles": profiled_launch(launch, config)})
+        require_sampled_headroom = "gpu_mem_util" in config or name.startswith("H4.")
+        minimum_mib = 768 if require_sampled_headroom else 512
         check_headroom(ready, minimum_mib)
         run_logged([python, "-m", "pip", "freeze"], output / "installed_packages.log", env, 30)
         run_logged([python, "-m", "pip", "check"], output / "dependency_check.log", env, 30)
@@ -345,7 +370,7 @@ def experiment(name, output, scratch, scenario=None, full=False):
                     collector.result()
             benchmark = output / "benchmark" / group
             rows.extend({"experiment": name, **row} for row in rows_for_run(benchmark, selected))
-            if screening_h3:
+            if require_sampled_headroom:
                 check_headroom(ready, minimum_mib, benchmark / "gpu_util.csv")
         verify_organizers()
     except BaseException as exc:
@@ -387,9 +412,9 @@ def experiment(name, output, scratch, scenario=None, full=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[23].*.json")))
+    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[234].*.json")))
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--scenario", choices=("S2", "S4"))
+    selection.add_argument("--scenario", choices=SCENARIOS)
     selection.add_argument("--full", action="store_true")
     parser.add_argument("--output-root", type=Path, default=Path("/kaggle/working/h2_diagnostics"))
     parser.add_argument("--scratch", type=Path, default=Path("/tmp/qwen-h2"))

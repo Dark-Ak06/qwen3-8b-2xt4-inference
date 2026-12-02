@@ -49,6 +49,34 @@ class H2DiagnosticsTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "missing"):
                 check_headroom(ready, 768, path)
 
+    def test_h4_profiles_change_one_setting_relative_to_the_control(self):
+        expected = [dict(router_policy=policy) for policy in ("tokens", "hybrid", "kv", "prefix")]
+        expected.extend((dict(long_prefill_token_threshold=1024), dict(max_num_active_seqs=10), dict(ngram_tokens=2)))
+        control = config_for("H4.0")
+        self.assertEqual({key: control[key] for key in ("max_num_seqs", "max_num_batched_tokens")},
+                         {key: config_for("H2.1")[key] for key in ("max_num_seqs", "max_num_batched_tokens")})
+        self.assertEqual((control["router_policy"], control["gpu_mem_util"]), ("requests", .90))
+        for number, changes in enumerate(expected, 1):
+            case = config_for(f"H4.{number}")
+            self.assertEqual({key: value for key, value in case.items()
+                              if key != "scenarios" and value != control.get(key)}, changes)
+
+    def test_h4_startup_rejects_mismatched_speculative_config(self):
+        config = config_for("H4.7")
+        spec = {"method": "ngram", "num_speculative_tokens": 2, "prompt_lookup_min": 2, "prompt_lookup_max": 4}
+        args = dict(max_num_seqs=32, max_num_batched_tokens=2048, max_model_len=8192,
+                    gpu_memory_utilization=.90, speculative_config=spec)
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            for index in range(2):
+                (output / f"replica_{index}.log").write_text(
+                    f"non-default args: {args!r}\nGPU KV cache size: 44,032 tokens\n")
+            self.assertEqual(len(profiled_launch(output, config)), 2)
+            spec["method"] = "eagle3"
+            (output / "replica_1.log").write_text(f"non-default args: {args!r}\nGPU KV cache size: 44,032 tokens\n")
+            with self.assertRaisesRegex(RuntimeError, "Replica 1.*n-gram"):
+                profiled_launch(output, config)
+
     def test_sse_first_content_handles_split_chunks(self):
         buffer = bytearray()
         self.assertFalse(first_token(buffer, b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n'))
@@ -157,7 +185,7 @@ class H2DiagnosticsTests(unittest.TestCase):
                 "with open(args[args.index('--out') + 1], 'w') as f:\n"
                 "    json.dump({'records': {scenario: []}, 'windows_s': {scenario: 1}}, f)\n"
             )
-            env = {**os.environ, "SCENARIOS": "S4", "RUN_QUALITY": "0",
+            env = {**os.environ, "SCENARIOS": "S1", "RUN_QUALITY": "0",
                    "PATH": str(root) + os.pathsep + os.environ["PATH"], "PYTHON_BIN": sys.executable,
                    "QUALITY_SCRIPT": str(sentinel), "SCORE_SCRIPT": str(sentinel),
                    "BASELINE_JSON": str(baseline), "LOADGEN_SCRIPT": str(loadgen),
@@ -165,7 +193,7 @@ class H2DiagnosticsTests(unittest.TestCase):
             subprocess.run(["bash", "scripts/run_all.sh", "test"], env=env, cwd=root,
                            check=True, capture_output=True, timeout=15)
             result = root / "results/test"
-            self.assertEqual(list(json.loads((result / "run.json").read_text())["records"]), ["S4"])
+            self.assertEqual(list(json.loads((result / "run.json").read_text())["records"]), ["S1"])
             self.assertFalse((result / "quality.json").exists())
             self.assertNotIn("SCORE:", (result / "score.log").read_text())
             blocked = subprocess.run(["bash", "scripts/run_all.sh", "full"],

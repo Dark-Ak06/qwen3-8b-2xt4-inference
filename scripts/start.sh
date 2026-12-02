@@ -54,6 +54,20 @@ fi
 read -r -a eagle_replicas <<< "${EAGLE3_REPLICAS//,/ }"
 eagle_enabled=(0 0)
 speculative_args=()
+engine_overrides=()
+if [[ -n $LONG_PREFILL_TOKEN_THRESHOLD ]]; then
+    [[ $LONG_PREFILL_TOKEN_THRESHOLD =~ ^[1-9][0-9]*$ ]] || fail 'LONG_PREFILL_TOKEN_THRESHOLD must be a positive integer.'
+    engine_overrides+=(--long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD")
+fi
+if [[ -n $MAX_NUM_ACTIVE_SEQS ]]; then
+    [[ $MAX_NUM_ACTIVE_SEQS =~ ^[1-9][0-9]*$ ]] || fail 'MAX_NUM_ACTIVE_SEQS must be a positive integer.'
+    engine_overrides+=(--max-num-active-seqs "$MAX_NUM_ACTIVE_SEQS")
+fi
+if [[ -n $NGRAM_TOKENS ]]; then
+    [[ $NGRAM_TOKENS =~ ^[1-9][0-9]*$ ]] || fail 'NGRAM_TOKENS must be a positive integer.'
+    ((${#eagle_replicas[@]} == 0)) || fail 'N-gram and EAGLE3 cannot be enabled together.'
+    engine_overrides+=(--speculative-config "{\"method\":\"ngram\",\"num_speculative_tokens\":$NGRAM_TOKENS,\"prompt_lookup_min\":2,\"prompt_lookup_max\":4}")
+fi
 if ((${#eagle_replicas[@]})); then
     [[ -d $EAGLE3_PATH ]] || fail 'Set EAGLE3_PATH to the local draft checkpoint directory.'
     [[ $EAGLE3_TOKENS =~ ^[1-9][0-9]*$ ]] || fail 'EAGLE3_TOKENS must be a positive integer.'
@@ -158,7 +172,7 @@ for ((id = 0; id < REPLICA_COUNT; id++)); do
         --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-model-len "$MAX_MODEL_LEN"
         --gpu-memory-utilization "$GPU_MEM_UTIL" --cpu-offload-gb "$CPU_OFFLOAD_GB"
         --attention-backend "$ATTENTION_BACKEND" --enable-chunked-prefill
-        "$prefix_flag" "${quant_args[@]}")
+        "$prefix_flag" "${quant_args[@]}" "${engine_overrides[@]}")
     if ((eagle_enabled[id])); then
         args+=("${speculative_args[@]}")
     fi

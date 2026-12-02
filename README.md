@@ -50,6 +50,7 @@ Set flags in `configs/default.env` or load an override file with `CONFIG_FILE`. 
 - Outside idle preference, the first system and first user message select a sticky backend. If that replica's in-flight requests exceed the per-replica average by more than `MARGIN` (default `1`), the router sends the request to the least-loaded replica. Requests without a chat key use least-loaded routing as well.
 - `MAX_INFLIGHT` (default `64`) caps concurrent requests from upload through proxy completion. Requests over capacity receive `429` with `Retry-After: 1`. The router caps request bodies at 4 MiB. `/stats` reports active requests, rejections, and per-backend request, completion, error, and cancellation counts.
 - `LOG_LEVEL` defaults to `WARNING`. `DEBUG` enables access logging.
+- `ROUTER_POLICY` defaults to `requests`. The H4 `tokens`, `kv`, `prefix`, and `hybrid` settings are opt-in. Router stats and benchmark archives expose their load estimates and decision overhead.
 
 ## CPU-only tests
 
@@ -63,6 +64,8 @@ python -m unittest discover -s tests -v
 To try the HTTP endpoints manually, start two instances of `tools/mock_backend.py` with `--port 8001 --id 0` and `--port 8002 --id 1`, then run `python server/router.py`. Set `stream_options.include_usage` to `true` to request the final usage chunk.
 
 ## Benchmark runs
+
+For H4, use [the advanced screening notebook](notebooks/fourth_gpu_optimization.ipynb). It supports same-scenario controls and full Quality plus all four scenarios for a finalist. See the [verified H3 diagnostics and scorer analysis](docs/experiments/H3_diagnostic_report.md) and [H4 execution plan](docs/experiments/H4_optimization_plan.md).
 
 For H3, use [the optimization notebook](notebooks/third_gpu_optimization.ipynb). It starts with a full H2.1 validation and supports individual memory and concurrency screens. See [the seven-run H2 analysis](docs/experiments/H2_complete_analysis.md) and [H3 plan](docs/experiments/H3_optimization_plan.md).
 

@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -10,7 +11,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 from yarl import URL
 
-from server.router import create_app, session_key
+from server.router import Router, create_app, estimate_work, frame_count, metric_sample, session_key
 from tools.mock_backend import create_app as mock_backend
 
 
@@ -36,6 +37,8 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             "IDLE_THRESHOLD": "0",
             "PREFERRED_IDLE": "0",
             "MAX_INFLIGHT": "64",
+            "ROUTER_POLICY": "requests",
+            "ROUTER_CAPACITY_TOKENS": "",
             **settings,
         }
         with patch.dict(os.environ, config):
@@ -127,7 +130,7 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
 
         backend = web.Application()
         backend.router.add_post(CHAT, raw_backend)
-        await self.start_stack([backend])
+        await self.start_stack([backend], ROUTER_POLICY="tokens")
         body = (b'{ "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 6, '
                 b'"temperature": 0.5, "ignore_eos": true, "stream": true, '
                 b'"stream_options": {"include_usage": true}, "chat_template_kwargs": {"enable_thinking": false} }')
@@ -257,17 +260,202 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
             await response.prepare(request)
             try:
-                await response.write(b"data: first\n\n")
+                await response.write(b"data: role\n\nda")
+                await response.write(b"ta: first\n\n")
                 await asyncio.Future()
             finally:
                 closed.set()
 
         backend = web.Application(handler_args={"handler_cancellation": True})
         backend.router.add_post(CHAT, blocking_stream)
-        await self.start_stack([backend])
-        async with self.client.post(CHAT, json={"stream": True, "messages": MESSAGES}) as response:
+        await self.start_stack([backend], ROUTER_POLICY="tokens")
+        async with self.client.post(CHAT, json={"stream": True, "messages": MESSAGES, "max_tokens": 10}) as response:
+            self.assertEqual(await response.content.readline(), b"data: role\n")
+            self.assertEqual(await response.content.readline(), b"\n")
             self.assertEqual(await response.content.readline(), b"data: first\n")
+            active = (await self.stats())["backends"][0]
+            self.assertEqual(active["estimated_pending_prompt"], 0)
+            self.assertEqual(active["estimated_remaining_output"], 9)
+            self.assertEqual(active["observed_generating"], 1)
         await asyncio.wait_for(closed.wait(), 2)
         stats = await self.stats()
         self.assertEqual(stats["in_flight"], 0)
         self.assertEqual(stats["backends"][0]["cancelled"], 1)
+        self.assertEqual(stats["backends"][0]["estimated_work"], 0)
+        self.assertEqual(stats["backends"][0]["observed_generating"], 0)
+
+    def held_backend(self, index, release):
+        async def handler(request):
+            payload = await request.json()
+            response = web.StreamResponse(headers={"X-Backend-ID": str(index)})
+            await response.prepare(request)
+            if payload.get("stream"):
+                await release.wait()
+            return response
+
+        backend = web.Application()
+        backend.router.add_post(CHAT, handler)
+        return backend
+
+    async def test_tokens_balance_unequal_work_at_equal_inflight(self):
+        release = asyncio.Event()
+        self.addCleanup(release.set)
+        await self.start_stack([self.held_backend(i, release) for i in range(2)], ROUTER_POLICY="tokens")
+
+        def request(text, budget, stream):
+            return self.client.post(CHAT, json={
+                "messages": [{"role": "user", "content": text}],
+                "max_completion_tokens": budget, "stream": stream,
+            })
+
+        try:
+            async with request("long prompt " * 1200, 700, True) as long:
+                self.assertEqual(long.headers["X-Backend-ID"], "0")
+                async with request("short", 30, True) as short:
+                    self.assertEqual(short.headers["X-Backend-ID"], "1")
+                    async with request("probe", 8, False) as probe:
+                        self.assertEqual(probe.headers["X-Backend-ID"], "1")
+                    stats = await self.stats()
+                    self.assertEqual([item["in_flight"] for item in stats["backends"]], [1, 1])
+                    self.assertGreater(stats["backends"][0]["estimated_work"],
+                                       stats["backends"][1]["estimated_work"])
+                    self.assertEqual(stats["routing"]["decisions"], 3)
+                    self.assertGreater(stats["routing"]["mean_decision_us"], 0)
+                    release.set()
+                    await short.read()
+                await long.read()
+        finally:
+            release.set()
+        self.assertEqual([item["estimated_work"] for item in (await self.stats())["backends"]], [0, 0])
+
+    async def test_prefix_locality_prefers_recent_reuse(self):
+        release = asyncio.Event()
+        self.addCleanup(release.set)
+        await self.start_stack([self.held_backend(i, release) for i in range(2)], ROUTER_POLICY="prefix")
+        prefix = "common system prompt " * 150
+
+        def request(system, user, stream=False):
+            return self.client.post(CHAT, json={
+                "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+                "max_tokens": 1, "stream": stream,
+            })
+
+        try:
+            async with request(prefix, "first turn") as warmup:
+                self.assertEqual(warmup.headers["X-Backend-ID"], "0")
+                await warmup.read()
+            async with request("other", "block the preferred replica", stream=True) as held:
+                self.assertEqual(held.headers["X-Backend-ID"], "0")
+                async with request(prefix, "new question with the same system prefix") as same_prefix:
+                    self.assertEqual(same_prefix.headers["X-Backend-ID"], "0")
+                async with request("unseen prefix", "different") as new_prefix:
+                    self.assertEqual(new_prefix.headers["X-Backend-ID"], "1")
+        finally:
+            release.set()
+
+    async def test_kv_routes_using_live_occupancy_and_capacity(self):
+        apps = []
+        for index in range(2):
+            async def metrics(request, replica=index):
+                return web.Response(body=(
+                    f'vllm:kv_cache_usage_perc{{engine="0"}} {[0.9, 0.2][replica]}\n'
+                    f'vllm:cache_config_info{{block_size="64",kv_cache_size_tokens="{40000 + replica * 1000}"}} 1\n'
+                ).encode())
+
+            app = mock_backend(str(index))
+            app.router.add_get("/metrics", metrics)
+            apps.append(app)
+        await self.start_stack(apps, ROUTER_POLICY="kv")
+
+        async def loaded():
+            while True:
+                stats = await self.stats()
+                if all(backend["kv_usage"] is not None for backend in stats["backends"]):
+                    return stats
+                await asyncio.sleep(0.01)
+
+        stats = await asyncio.wait_for(loaded(), 2)
+        self.assertEqual([item["kv_capacity_tokens"] for item in stats["backends"]], [40000, 41000])
+        async with self.client.post(COMPLETIONS, json={"prompt": "Hi", "max_tokens": 1}) as response:
+            self.assertEqual(response.headers["X-Backend-ID"], "1")
+
+    async def test_token_work_released_on_connector_failure_and_recovery(self):
+        first, _ = await self.start_stack(ROUTER_POLICY="tokens")
+        await first.close()
+        for _ in range(2):
+            async with self.client.post(COMPLETIONS, json={"prompt": "Hi", "max_tokens": 1}) as response:
+                self.assertEqual(response.headers["X-Backend-ID"], "1")
+                await response.read()
+        stats = await self.stats()
+        self.assertEqual([item["estimated_work"] for item in stats["backends"]], [0, 0])
+        self.assertEqual(stats["backends"][0]["errors"], 1)
+        self.assertEqual(stats["backends"][1]["completed"], 2)
+
+
+class RoutingPolicyTests(unittest.TestCase):
+    def create_router(self, policy, **extra):
+        with patch.dict(os.environ, {"ROUTER_POLICY": policy, "PREFERRED_IDLE": "0",
+                                    "ROUTER_CAPACITY_TOKENS": "", **extra}):
+            return Router()
+
+    def test_estimator_preserves_budget_with_token_ids_and_chat(self):
+        exact = estimate_work(b'{"prompt":[1,2,3],"max_tokens":4,"n":2}', 8192, False)
+        self.assertEqual((exact.prompt, exact.output), (3, 8))
+        chat = estimate_work(b'{"messages":[{"content":"test"}],"max_completion_tokens":40}', 32, True)
+        self.assertEqual((chat.prompt, chat.output), (13, 19))
+        self.assertIsNone(estimate_work(b'{', 8192, False))
+
+    def test_kv_stale_or_missing_falls_back_to_work_and_uses_capacity(self):
+        router = self.create_router("kv", ROUTER_CAPACITY_TOKENS="40000,20000")
+        work = estimate_work(b'{"prompt":"abcd","max_tokens":30}', 8192, False)
+        for state in router.routing.values():
+            state.kv_usage = 0.3
+            state.kv_at = time.monotonic()
+            state.output = 40
+        self.assertEqual(router.select_experimental(work, router.backends), (router.backends[0], "kv_pressure"))
+        router.routing[router.backends[0].url].output = 400
+        router.routing[router.backends[0].url].kv_at -= 10
+        self.assertEqual(router.select_experimental(work, router.backends),
+                         (router.backends[1], "kv_unavailable_tokens"))
+        self.assertEqual(metric_sample(b"vllm:kv_cache_usage_perc NaN\n"), (None, None))
+
+    def test_kv_scrape_retains_reservations_created_while_fetching(self):
+        router = self.create_router("kv")
+        state = router.routing[router.backends[0].url]
+        with patch("server.router.time.monotonic", side_effect=[100, 102, 103]):
+            old = state.reserve_kv(500)
+            concurrent = state.reserve_kv(700)
+            state.observe_kv(0.4, 44032, started=101)
+        self.assertEqual(state.kv_reserved, 700)
+        state.release_kv(old)
+        self.assertEqual(state.kv_reserved, 700)
+        state.release_kv(concurrent)
+        self.assertEqual(state.kv_reserved, 0)
+
+    def test_hybrid_prefers_prefix_until_token_cost_outweighs_it(self):
+        router = self.create_router("hybrid")
+        body = json.dumps({"prompt": "reusable " * 300, "max_tokens": 30}).encode()
+        work = estimate_work(body, 8192, True)
+        cached = router.routing[router.backends[1].url]
+        cached.remember(work, time.monotonic())
+        self.assertIs(router.select_experimental(work, router.backends)[0], router.backends[1])
+        cached.output = 2000
+        self.assertIs(router.select_experimental(work, router.backends)[0], router.backends[0])
+
+    def test_failed_replica_reenters_ranking_after_cooldown(self):
+        router = self.create_router("tokens")
+        work = estimate_work(b'{"prompt":"hello","max_tokens":1}', 8192, False)
+        preferred = router.routing[router.backends[0].url]
+        preferred.retry_after = time.monotonic() + 10
+        self.assertIs(router.select_experimental(work, router.backends)[0], router.backends[1])
+        preferred.retry_after = time.monotonic() - 1
+        self.assertIs(router.select_experimental(work, router.backends)[0], router.backends[0])
+
+    def test_frame_count_handles_split_markers_and_coalesced_frames(self):
+        chunks = (b"da", b"ta: r\n\n", b"da", b'ta: a\n\ndata: b\n\ndata: c\n\n')
+        tail = b"\n"
+        frames = []
+        for chunk in chunks:
+            count, tail = frame_count(tail, chunk)
+            frames.append(count)
+        self.assertEqual(frames, [0, 1, 0, 3])
