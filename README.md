@@ -64,6 +64,8 @@ To try the HTTP endpoints manually, start two instances of `tools/mock_backend.p
 
 ## Benchmark runs
 
+For targeted S4 and S2 screening, use [the H2 Kaggle notebook](notebooks/second_gpu_diagnostics.ipynb) and [the diagnostics plan](docs/experiments/H2_diagnostics_plan.md). The archived repeat is documented in [H1 repeat results](docs/experiments/H1_repeat_results.md).
+
 With the inference server running, use the same configuration as the launcher and pick a fresh experiment name. The organizer benchmarks need `aiohttp`, `transformers`, `pyarrow`, and `huggingface_hub`, plus access to the model tokenizer and pinned datasets in `organizers/contest.json`.
 
 ```bash

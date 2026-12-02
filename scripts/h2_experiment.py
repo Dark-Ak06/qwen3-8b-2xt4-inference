@@ -1,0 +1,375 @@
+import argparse
+import ast
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+import csv
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+from runpy import run_path
+import signal
+import socket
+import subprocess
+from shutil import disk_usage
+import sys
+from threading import Event
+import time
+from uuid import uuid4
+import zipfile
+
+from scripts.h2_metrics import capture, get, selected_gauges
+from scripts.notebook_venv import ensure_venv
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FULL = "S3,S1,S2,S4"
+PORTS = (8000, 8001, 8002)
+ROUTER = "http://127.0.0.1:8000"
+BACKENDS = tuple(f"http://127.0.0.1:{port}" for port in PORTS[1:])
+SECRET = re.compile(rb"(?i)(?:github_pat_[\w]{30,}|gh[pousr]_[\w]{30,}|hf_[\w]{30,}|"
+                    rb"sk-[\w-]{30,}|KGAT_[\w-]{24,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
+                    rb"https?://[^\s/]+:[^\s/@]+@|"
+                    rb"(?:Authorization:\s*Bearer\s+|[?&](?:token|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^\s\"'&]+)")
+ARTIFACTS = {
+    "active.env", "baseline.json", "benchmark_driver.log", "checkpoint.log", "checkpoint_path.txt",
+    "cleanup.json", "dependencies.log", "dependency_check.log", "diagnostic_report.md", "diagnostic_summary.json",
+    "environment.json", "experiment_comparison.csv", "git_commit.txt", "gpu_monitor.log", "gpu_summary.txt",
+    "gpu_util.csv", "install.log", "installed_packages.log", "loadgen.log", "organizer_sha256.json",
+    "prometheus_raw.jsonl", "quality.json", "quality.log", "ready.json", "replica_0.log", "replica_1.log",
+    "replica_metrics.jsonl", "requested_config.json", "router.log", "router_events.jsonl", "router_metrics.jsonl",
+    "run.json", "scenario_timing.json", "score.log", "startup.log", "venv.log", "virtualenv.log",
+    "virtualenv_install.log",
+}
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def config_for(name):
+    path = ROOT / "configs/experiments" / f"{name}.json"
+    config = json.loads(path.read_text())
+    seq, batch = config["max_num_seqs"], config["max_num_batched_tokens"]
+    if type(seq) is not int or type(batch) is not int or not 0 < seq <= batch <= 8192:
+        raise ValueError(f"Invalid scheduler limits in {name}")
+    if not config["scenarios"] or set(config["scenarios"]) - {"S2", "S4"}:
+        raise ValueError(f"Invalid screening scenarios in {name}")
+    return config
+
+
+def verify_organizers():
+    hashes = {}
+    for path in sorted((ROOT / "organizers").iterdir()):
+        if path.is_file():
+            expected = subprocess.check_output(["git", "show", f"5f82e72:organizers/{path.name}"], cwd=ROOT)
+            observed = path.read_bytes()
+            if expected != observed:
+                raise RuntimeError(f"Organizer checksum mismatch for {path.name}")
+            hashes[path.name] = hashlib.sha256(observed).hexdigest()
+    if len(hashes) != 9:
+        raise RuntimeError("Expected nine organizer files")
+    return hashes
+
+
+def stop_process(process, grace=25):
+    if process.poll() is not None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        process.wait(timeout=5)
+        return
+    try:
+        process.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(timeout=5)
+
+
+def spawn(command, log, env):
+    with log.open("x", encoding="utf-8") as stream:
+        return subprocess.Popen(command, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
+                                stdout=stream, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def run_logged(command, log, env, timeout, server=None):
+    process = spawn(command, log, env)
+    deadline = time.monotonic() + timeout
+    try:
+        while process.poll() is None:
+            if server is not None and server.poll() is not None:
+                raise RuntimeError(f"Serving stack exited during benchmark. See {log}")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Command timed out. See {log}")
+            time.sleep(.2)
+        if process.returncode:
+            raise RuntimeError(f"Command exited {process.returncode}. See {log}")
+    finally:
+        stop_process(process)
+
+
+def ports_free():
+    for port in PORTS:
+        with socket.socket() as sock:
+            sock.settimeout(1)
+            if sock.connect_ex(("127.0.0.1", port)) == 0:
+                return False
+    return True
+
+
+def gpu_state():
+    result = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,uuid,name,compute_cap,driver_version,memory.total,memory.used",
+         "--format=csv,noheader,nounits"], text=True, timeout=10,
+    )
+    return [[value.strip() for value in row] for row in csv.reader(result.splitlines())]
+
+
+def gpu_idle():
+    queried = subprocess.check_output(
+        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"], text=True, timeout=10,
+    )
+    return not queried.strip()
+
+
+def wait_for(predicate, server, seconds, message):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if server is not None and server.poll() is not None:
+            raise RuntimeError("Serving stack exited. Check launch/startup.log.")
+        try:
+            if predicate():
+                return
+        except OSError:
+            pass
+        time.sleep(1)
+    raise TimeoutError(message)
+
+
+def drained():
+    if json.loads(get(ROUTER + "/stats"))["in_flight"]:
+        return False
+    for backend in BACKENDS:
+        gauges = {sample["name"]: sample["value"] for sample in selected_gauges(get(backend + "/metrics"))}
+        if any(gauges.get(f"vllm:num_requests_{phase}") != 0 for phase in ("running", "waiting")):
+            return False
+    return True
+
+
+def profiled_launch(launch, config):
+    profiles = []
+    for index in range(2):
+        log = (launch / f"replica_{index}.log").read_text(encoding="utf-8")
+        line = next((line for line in log.splitlines() if "non-default args: " in line), None)
+        capacity = re.search(r"GPU KV cache size: ([0-9,]+) tokens", log)
+        if line is None or capacity is None:
+            raise RuntimeError(f"Replica {index} did not log its launch settings and capacity.")
+        args = ast.literal_eval(line.split("non-default args: ", 1)[1])
+        if any(args.get(key) != config[key] for key in ("max_num_seqs", "max_num_batched_tokens")):
+            raise RuntimeError(f"Replica {index} scheduler limits differ from the experiment.")
+        tokens = int(capacity[1].replace(",", ""))
+        if tokens < args["max_model_len"]:
+            raise RuntimeError(f"Replica {index} has insufficient KV capacity for the configured context.")
+        profiles.append({"replica": index, "args": args, "kv_capacity_tokens": tokens,
+                         "kernel_lines": [line for line in log.splitlines() if "Using " in line
+                                          and ("backend" in line or "Kernel" in line)]})
+    return profiles
+
+
+def rows_for_run(path, official):
+    if not (path / "run.json").is_file():
+        return []
+    stats, error = official["run_stats"](path / "run.json")
+    run = json.loads((path / "run.json").read_text())
+    timing = json.loads((path / "scenario_timing.json").read_text())
+    events = path.parents[1] / "launch/router_events.jsonl"
+    dispatches = [json.loads(line) for line in events.read_text().splitlines()] if events.is_file() else []
+    quality = path / "quality.json"
+    quality_acc = json.loads(quality.read_text())["acc"] if quality.exists() else None
+    with (path / "gpu_util.csv").open(newline="", encoding="utf-8") as stream:
+        samples = list(csv.DictReader(stream))
+    score = (path / "score.log").read_text().splitlines() if (path / "score.log").exists() else []
+    overall = next((line for line in score if line.startswith("SCORE:")), None) if path.name == "full" else None
+    rows = []
+    for sc, values in stats.items():
+        start, end = (timing[sc][key] for key in ("start_ts", "end_ts"))
+        routing = [item for item in dispatches if start <= item.get("dispatch_ts", 0) < end]
+        gpu = {}
+        for index in ("0", "1"):
+            readings = [item for item in samples if item["gpu_index"] == index
+                        and start <= float(item["timestamp_unix"]) < min(end, start + values["window_s"])]
+            utilization = [int(item["utilization_gpu_pct"]) for item in readings if item["utilization_gpu_pct"]]
+            memory = [int(item["memory_used_mib"]) for item in readings if item["memory_used_mib"]]
+            gpu[index] = {"utilization_pct": sum(utilization) / len(utilization) if utilization else None,
+                          "peak_memory_mib": max(memory, default=None), "samples": len(utilization)}
+        rows.append({"scenario": sc, **values, "error_fraction_run": error,
+                     "timeouts": sum(item["status"] == "timeout" for item in run["records"][sc]),
+                     "retries": sum(item["retries"] for item in run["records"][sc]),
+                     "replica_attempts": dict(Counter(item["backend"] for item in routing)),
+                     "routing_reasons": dict(Counter(item["reason"] for item in routing)),
+                     "router_rejected": sum(item["status"] == 429 for item in dispatches
+                                            if "backend" not in item and start <= item["start_ts"] < end),
+                     "quality_acc": quality_acc, "gpu": gpu,
+                     "published_baseline_score": overall})
+    return rows
+
+
+def write_comparison(path, rows):
+    fields = ["experiment", "scenario", "goodput_per_min", "ttft_p50", "ttft_p95", "tpot_p50", "tpot_p95",
+              "e2e_p50", "errors", "timeouts", "quality_acc", "published_baseline_score"]
+    with path.open("w", newline="", encoding="utf-8") as stream:
+        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def archive(output):
+    destination = output.parent / (output.name + ".zip")
+    with zipfile.ZipFile(destination, "x", compression=zipfile.ZIP_DEFLATED) as zipped:
+        for path in sorted(output.rglob("*")):
+            if path.name in ARTIFACTS and path.is_file() and not path.is_symlink():
+                contents = path.read_bytes()
+                zipped.writestr(path.relative_to(output).as_posix(), SECRET.sub(b"[REDACTED]", contents))
+    with zipfile.ZipFile(destination) as zipped:
+        invalid = zipped.testzip()
+        if invalid:
+            raise RuntimeError(f"Failed ZIP integrity check for {invalid}")
+    digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+    destination.with_suffix(".zip.sha256").write_text(f"{digest}  {destination.name}\n", encoding="ascii")
+    print(f"Archive {destination} | {destination.stat().st_size:,} bytes | SHA-256 {digest}", flush=True)
+    return destination
+
+
+def experiment(name, output, scratch, scenario=None, full=False):
+    config = config_for(name)
+    if scenario is not None and scenario not in config["scenarios"]:
+        raise ValueError(f"{name} does not cover {scenario}")
+    scenarios = [FULL] if full else [scenario] if scenario else config["scenarios"]
+    output.mkdir(parents=True)
+    scratch.mkdir(parents=True, exist_ok=True)
+    launch = output / "launch"
+    launch.mkdir()
+    failure = None
+    server = None
+    started = None
+    rows = []
+    try:
+        write_json(output / "organizer_sha256.json", verify_organizers())
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        (output / "git_commit.txt").write_text(commit + "\n", encoding="ascii")
+        initial = gpu_state()
+        write_json(output / "environment.json", {"python": sys.version, "gpus": initial,
+                                                  "cpu_affinity": sorted(os.sched_getaffinity(0))})
+        if (len(initial) != 2 or any("T4" not in row[2] or row[3] != "7.5"
+                                    or int(row[4].split(".")[0]) < 580 or int(row[5]) < 15360
+                                    for row in initial)):
+            raise RuntimeError("Select two Tesla T4 GPUs with the CUDA 13 compatible driver.")
+        if not ports_free() or not gpu_idle():
+            raise RuntimeError("Service ports and both GPUs must be idle before starting.")
+        if disk_usage(scratch).free < 15 * 1024**3:
+            raise RuntimeError("The scratch volume needs at least 15 GiB free for packages, caches and AWQ weights.")
+        write_json(output / "requested_config.json", {"experiment": name, **config, "selected_scenarios": scenarios})
+        keys = set(re.findall(r"(?m)^([A-Z_][A-Z_0-9]*)=", (ROOT / "configs/default.env").read_text()))
+        env = {key: value for key, value in os.environ.items()
+               if key not in keys | {"CONFIG_FILE", "PYTHON_BIN", "PYTHONPATH", "PYTHONHOME", "BASE_URL",
+                                     "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY"}}
+        env.update(HF_HOME=str(scratch / "hf-cache"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
+                   PIP_CACHE_DIR=str(scratch / "pip-cache"), XDG_CACHE_HOME=str(scratch / "cache"),
+                   VLLM_LOGGING_LEVEL="INFO",
+                   VLLM_CACHE_ROOT=str(scratch / "vllm-cache"), CUDA_DEVICE_ORDER="PCI_BUS_ID")
+        python = ensure_venv(scratch / "venv", output, env, run_logged)
+        env.update(PATH=str(python.parent) + os.pathsep + env["PATH"], PYTHON_BIN=str(python),
+                   START_FOREGROUND="1", START_LOG_DIR=str(launch), ROUTER_EVENT_LOG=str(launch / "router_events.jsonl"),
+                   GPU_DEVICES=",".join(row[1] for row in initial), WHEELS_DIR="",
+                   MAX_NUM_SEQS=str(config["max_num_seqs"]), MAX_NUM_BATCHED_TOKENS=str(config["max_num_batched_tokens"]))
+        run_logged([python, "-m", "pip", "install", "wrapt", "pyarrow"], output / "dependencies.log", env, 240)
+        started = time.monotonic()
+        server = spawn(["bash", "scripts/start.sh"], launch / "startup.log", env)
+        wait_for(lambda: get(ROUTER + "/health") is not None, server, 900, "Startup health deadline expired")
+        ready = gpu_state()
+        write_json(launch / "ready.json", {"seconds_to_health": time.monotonic() - started, "gpus": ready,
+                                          "profiles": profiled_launch(launch, config)})
+        if any(int(row[-2]) - int(row[-1]) < 512 for row in ready):
+            raise RuntimeError("Less than 512 MiB free on a GPU after profiling. Review startup logs.")
+        run_logged([python, "-m", "pip", "freeze"], output / "installed_packages.log", env, 30)
+        run_logged([python, "-m", "pip", "check"], output / "dependency_check.log", env, 30)
+        selected = run_path(str(ROOT / "organizers/score.py"))
+        for case in scenarios:
+            wait_for(drained, server, 45, "Queues did not drain before scenario.")
+            group = "full" if full else case
+            metrics = output / "metrics" / group
+            metrics.mkdir(parents=True)
+            stop = Event()
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                collector = worker.submit(capture, metrics, BACKENDS, ROUTER, stop)
+                try:
+                    run_logged(["bash", "scripts/run_all.sh", group], metrics / "benchmark_driver.log",
+                               {**env, "BASE_URL": ROUTER, "RESULTS_DIR": str(output / "benchmark"),
+                                "SCENARIOS": case, "RUN_QUALITY": "1" if full else "0"},
+                               5000 if full else 2200, server)
+                    wait_for(drained, server, 45, "Queues did not drain after scenario.")
+                finally:
+                    stop.set()
+                    collector.result()
+            rows.extend({"experiment": name, **row} for row in rows_for_run(output / "benchmark" / group, selected))
+        verify_organizers()
+    except BaseException as exc:
+        failure = exc
+    finally:
+        if server is not None:
+            try:
+                stop_process(server)
+                wait_for(lambda: ports_free() and gpu_idle(), None, 45, "GPU processes or service ports remain active.")
+                write_json(output / "cleanup.json", {"gpus": gpu_state(), "ports_free": True, "gpu_idle": True})
+            except Exception as exc:
+                write_json(output / "cleanup.json", {"error": str(exc)})
+                if failure is None:
+                    failure = exc
+        summary = {"experiment": name, "mode": "full" if full else "screening",
+                   "status": "failed" if failure is not None else "complete", "rows": rows}
+        if failure is not None:
+            summary["error"] = str(failure)
+        write_json(output / "diagnostic_summary.json", summary)
+        write_comparison(output / "experiment_comparison.csv", rows)
+        report = [f"# {name} {summary['mode']}", "", f"Status **{summary['status']}**.", ""]
+        if failure is not None:
+            report.append(str(failure))
+        for row in rows:
+            report.append(f"- {row['scenario']} goodput {row['goodput_per_min']:.2f}/min, "
+                          f"TTFT p95 {row['ttft_p95']} s, E2E p50 {row['e2e_p50']} s, "
+                          f"errors {row['errors']}, timeouts {row['timeouts']}, "
+                          f"GPU utilization {[gpu['utilization_pct'] for gpu in row['gpu'].values()]}.")
+        if full and rows:
+            report.append(f"Quality {rows[0]['quality_acc']:.2%}. {rows[0]['published_baseline_score']}")
+        if not full:
+            report.append("Single-scenario screening has no official score or quality result.")
+        (output / "diagnostic_report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
+        print("\n".join(report), flush=True)
+        archive(output)
+    if failure is not None:
+        raise failure
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("experiment", choices=[f"H2.{n}" for n in range(6)])
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--scenario", choices=("S2", "S4"))
+    selection.add_argument("--full", action="store_true")
+    parser.add_argument("--output-root", type=Path, default=Path("/kaggle/working/h2_diagnostics"))
+    parser.add_argument("--scratch", type=Path, default=Path("/tmp/qwen-h2"))
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
+    experiment(args.experiment, args.output_root / f"{args.experiment}-{tag}", args.scratch,
+               args.scenario, args.full)
+
+
+if __name__ == "__main__":
+    main()

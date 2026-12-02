@@ -31,9 +31,12 @@ BASE_URL=${BASE_URL%/v1}
 PYTHON_BIN=${PYTHON_BIN:-python3}
 set +a
 case "$SCENARIOS" in
-    S3,S1,S2,S4|S3) ;;
-    *) fail 'SCENARIOS must be S3,S1,S2,S4 for a full run or S3 for a diagnostic.' ;;
+    S3,S1,S2,S4|S3|S2|S4) ;;
+    *) fail 'Use the full scenario order or a single S3, S2, or S4 diagnostic.' ;;
 esac
+run_quality=${RUN_QUALITY:-1}
+[[ $run_quality == 0 || $run_quality == 1 ]] || fail 'RUN_QUALITY must be 0 or 1.'
+[[ $SCENARIOS != S3,S1,S2,S4 || $run_quality == 1 ]] || fail 'A full run requires quality validation.'
 
 missing=0
 for input in "$QUALITY_SCRIPT" "$LOADGEN_SCRIPT" "$SCORE_SCRIPT" "$BASELINE_JSON"; do
@@ -61,7 +64,7 @@ cp -- "$BASELINE_JSON" "$output_dir/baseline.json"
         fi
     done > "$output_dir/active.env" < <({
         sed -nE 's/^[[:blank:]]*(export[[:blank:]]+)?([a-zA-Z_][a-zA-Z_0-9]*)=.*/\2/p' -- "${config_files[@]}"
-        printf '%s\n' BACKENDS BASE_URL CONFIG_FILE PYTHON_BIN
+        printf '%s\n' BACKENDS BASE_URL CONFIG_FILE PYTHON_BIN RUN_QUALITY
     } | sort -u)
 )
 
@@ -128,7 +131,9 @@ done
 quality_json="$output_dir/quality.json"
 run_json="$output_dir/run.json"
 scenario_timing="$output_dir/scenario_timing.json"
-run_stage quality quality.json 45m "$QUALITY_SCRIPT" --url "$BASE_URL" --out "$quality_json"
+if [[ $run_quality == 1 ]]; then
+    run_stage quality quality.json 45m "$QUALITY_SCRIPT" --url "$BASE_URL" --out "$quality_json"
+fi
 run_stage loadgen run.json 35m scripts/gpu_monitor.py record-windows "$scenario_timing" -- \
     "$PYTHON_BIN" -u "$LOADGEN_SCRIPT" --url "$BASE_URL" --scenarios "$SCENARIOS" --out "$run_json"
 
@@ -139,6 +144,6 @@ if [[ $SCENARIOS == S3,S1,S2,S4 ]]; then
     run_stage score '' 30s "$SCORE_SCRIPT" --baseline "$BASELINE_JSON" --quality "$quality_json" --run "$run_json"
     cat -- "$output_dir/score.log"
 else
-    printf 'S3 diagnostic. An overall contest score requires all four scenarios.\n' | tee "$output_dir/score.log"
+    printf '%s diagnostic. An overall contest score requires all four scenarios.\n' "$SCENARIOS" | tee "$output_dir/score.log"
 fi
 printf 'Results saved to %s\n' "$output_dir"

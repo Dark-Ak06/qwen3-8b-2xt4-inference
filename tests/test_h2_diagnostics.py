@@ -1,0 +1,150 @@
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+import unittest
+import zipfile
+
+from scripts.h2_experiment import ROOT, archive, config_for, profiled_launch, run_logged
+from scripts.h2_metrics import capture
+from server.router import first_token
+
+
+class H2DiagnosticsTests(unittest.TestCase):
+    def test_independent_configs(self):
+        expected = [(16, 2048, ["S4", "S2"]), (32, 2048, ["S4"]), (32, 4096, ["S4"]),
+                    (32, 8192, ["S4"]), (16, 4096, ["S2"]), (16, 8192, ["S2"])]
+        for index, (sequences, batch, scenarios) in enumerate(expected):
+            self.assertEqual(config_for(f"H2.{index}"), dict(max_num_seqs=sequences,
+                             max_num_batched_tokens=batch, scenarios=scenarios))
+
+    def test_sse_first_content_handles_split_chunks(self):
+        buffer = bytearray()
+        self.assertFalse(first_token(buffer, b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n'))
+        self.assertFalse(first_token(buffer, b'data: {"choices":[{"delta":'))
+        self.assertTrue(first_token(buffer, b'{"content":"hello"}}]}\n'))
+
+    def test_capture_both_replicas_with_raw_metrics_and_router_stats(self):
+        stop = Event()
+        sample = 'vllm:num_requests_running{engine="0"} 2\nvllm:num_preemptions_total 7\n'
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/stats":
+                    body = '{"in_flight": 4}'
+                    stop.set()
+                else:
+                    body = sample
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body.encode())
+
+            def log_message(self, *_args):
+                pass
+
+        with TemporaryDirectory() as temp, ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                url = f"http://127.0.0.1:{server.server_port}"
+                output = Path(temp)
+                capture(output, [url, url], url, stop)
+                structured = [json.loads(line) for line in (output / "replica_metrics.jsonl").read_text().splitlines()]
+                self.assertEqual([line["replica"] for line in structured], [0, 1])
+                self.assertEqual(structured[0]["metrics"][1]["value"], 7.0)
+                self.assertEqual(json.loads((output / "router_metrics.jsonl").read_text())["stats"]["in_flight"], 4)
+                for line in (output / "prometheus_raw.jsonl").read_text().splitlines():
+                    self.assertEqual(json.loads(line)["text"], sample)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_archive_integrity_and_exclusions(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "H2.1-fixture"
+            path.mkdir()
+            (path / "run.json").write_text("{}")
+            (path / "venv").mkdir()
+            (path / "venv/credentials.json").write_text("secret")
+            (path / "replica_0.log").write_text("download https://example.org/x?token=test-fixture-secret")
+            zipped = archive(path)
+            self.assertEqual(zipped.with_suffix(".zip.sha256").read_text().split()[0],
+                             hashlib.sha256(zipped.read_bytes()).hexdigest())
+            with zipfile.ZipFile(zipped) as contents:
+                self.assertIsNone(contents.testzip())
+                self.assertEqual(set(contents.namelist()), {"run.json", "replica_0.log"})
+                self.assertNotIn(b"test-fixture-secret", contents.read("replica_0.log"))
+
+    def test_startup_profiles_use_observed_capacity_and_limits(self):
+        config = config_for("H2.1")
+        with TemporaryDirectory() as temp:
+            output = Path(temp)
+            for n in range(2):
+                (output / f"replica_{n}.log").write_text(
+                    "non-default args: {'max_num_seqs': 32, 'max_num_batched_tokens': 2048, 'max_model_len': 8192}\n"
+                    "GPU KV cache size: 48,640 tokens\n"
+                )
+            self.assertEqual([p["kv_capacity_tokens"] for p in profiled_launch(output, config)], [48640, 48640])
+            with self.assertRaisesRegex(RuntimeError, "differ"):
+                profiled_launch(output, config_for("H2.0"))
+
+    @unittest.skipUnless(sys.platform == "linux", "process-group cleanup is Linux specific")
+    def test_timeout_reaps_stage(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            log = path / "timeout.log"
+            code = "import os, time; print(os.getpid(), flush=True); time.sleep(60)"
+            with self.assertRaises(TimeoutError):
+                run_logged([sys.executable, "-c", code], log, os.environ.copy(), .8)
+            pid = int(log.read_text())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(pid, 0)
+
+    @unittest.skipUnless(sys.platform == "linux", "Benchmark shell wrapper uses Linux utilities")
+    def test_screening_executes_only_selected_scenario_without_quality_or_score(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            for file in ("scripts/run_all.sh", "scripts/gpu_monitor.py", "configs/default.env"):
+                dest = root / file
+                dest.parent.mkdir(exist_ok=True)
+                shutil.copyfile(ROOT / file, dest)
+            sentinel = root / "unused.py"
+            sentinel.write_text("raise AssertionError('Quality and scoring are disabled for screening')\n")
+            baseline = root / "baseline.json"
+            baseline.write_text("{}")
+            smi = root / "nvidia-smi"
+            smi.write_text("#!/bin/sh\nprintf '0, 50, 1000\\n1, 50, 1000\\n'\n")
+            smi.chmod(0o755)
+            loadgen = root / "loadgen.py"
+            loadgen.write_text(
+                "import json, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "scenario = args[args.index('--scenarios') + 1]\n"
+                "print(f'== {scenario}: window 1 s', flush=True)\n"
+                "time.sleep(.2)\n"
+                "print(f'   {scenario}: 0 requests, {{}}', flush=True)\n"
+                "with open(args[args.index('--out') + 1], 'w') as f:\n"
+                "    json.dump({'records': {scenario: []}, 'windows_s': {scenario: 1}}, f)\n"
+            )
+            env = {**os.environ, "SCENARIOS": "S4", "RUN_QUALITY": "0",
+                   "PATH": str(root) + os.pathsep + os.environ["PATH"], "PYTHON_BIN": sys.executable,
+                   "QUALITY_SCRIPT": str(sentinel), "SCORE_SCRIPT": str(sentinel),
+                   "BASELINE_JSON": str(baseline), "LOADGEN_SCRIPT": str(loadgen),
+                   "RESULTS_DIR": str(root / "results"), "CONFIG_FILE": ""}
+            subprocess.run(["bash", "scripts/run_all.sh", "test"], env=env, cwd=root,
+                           check=True, capture_output=True, timeout=15)
+            result = root / "results/test"
+            self.assertEqual(list(json.loads((result / "run.json").read_text())["records"]), ["S4"])
+            self.assertFalse((result / "quality.json").exists())
+            self.assertNotIn("SCORE:", (result / "score.log").read_text())
+            blocked = subprocess.run(["bash", "scripts/run_all.sh", "full"],
+                                     env={**env, "SCENARIOS": "S3,S1,S2,S4"}, cwd=root,
+                                     capture_output=True, text=True, timeout=5)
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("requires quality validation", blocked.stderr)

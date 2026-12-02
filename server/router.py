@@ -7,6 +7,8 @@ import logging
 import math
 from operator import attrgetter
 import os
+import time
+from uuid import uuid4
 
 from aiohttp import (
     ClientConnectorError, ClientError, ClientSession, ClientTimeout, DummyCookieJar, TCPConnector, web,
@@ -22,6 +24,26 @@ HOP_HEADERS = {
 HEALTH_TIMEOUT = ClientTimeout(total=1)
 MAX_BODY_BYTES = 4 * 1024 * 1024
 LOAD = attrgetter("in_flight")
+
+
+def first_token(buffer, data):
+    buffer.extend(data)
+    while (end := buffer.find(b"\n")) >= 0:
+        line = bytes(buffer[:end])
+        del buffer[:end + 1]
+        if not line.startswith(b"data:"):
+            continue
+        try:
+            event = json.loads(line[5:])
+            if any(choice.get("text") or (choice.get("delta") or {}).get("content")
+                   or (choice.get("delta") or {}).get("reasoning")
+                   for choice in event.get("choices") or []):
+                return True
+        except (ValueError, AttributeError, TypeError):
+            pass
+    if len(buffer) > 256 * 1024:
+        buffer.clear()
+    return False
 
 
 @dataclass(slots=True)
@@ -87,6 +109,14 @@ class Router:
         self.preferred_idle = [self.backends[index] for index in preferred]
         self.in_flight = 0
         self.rejected = 0
+        self.event_path = os.getenv("ROUTER_EVENT_LOG")
+
+    def log_event(self, event):
+        try:
+            with open(self.event_path, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps(event) + "\n")
+        except OSError:
+            logging.exception("Could not write router diagnostic event")
 
     async def client_session(self, app: web.Application):
         timeout = ClientTimeout(total=None, connect=3)
@@ -101,22 +131,25 @@ class Router:
             self.session = session
             yield
 
-    def select_backend(self, key: int | None) -> Backend:
+    def select_backend(self, key: int | None) -> tuple[Backend, str]:
         active = sum(backend.in_flight for backend in self.backends)
         if active < self.idle_threshold and self.preferred_idle:
-            return min(self.preferred_idle, key=LOAD)
+            return min(self.preferred_idle, key=LOAD), "idle_preference"
         if key is not None:
             sticky = self.backends[key % len(self.backends)]
             if sticky.in_flight <= active / len(self.backends) + self.margin:
-                return sticky
-        return min(self.backends, key=LOAD)
+                return sticky, "sticky_hit"
+        return min(self.backends, key=LOAD), "least_loaded" if key is None else "sticky_capacity_fallback"
 
     def reject(self) -> web.Response:
         self.rejected += 1
         return error_response(429, "Too many in-flight requests", headers={"Retry-After": "1"})
 
     async def proxy(self, request: web.Request) -> web.StreamResponse:
+        event = {"id": uuid4().hex, "start_ts": time.time(), "path": request.path} if self.event_path else None
         if self.in_flight >= self.max_inflight:
+            if event is not None:
+                self.log_event({**event, "status": 429, "reason": "admission_limit"})
             return self.reject()
         self.in_flight += 1
         try:
@@ -125,24 +158,32 @@ class Router:
             if (body and request.path == "/v1/chat/completions"
                     and request.headers.get("Content-Encoding", "identity").lower() == "identity"):
                 key = session_key(body)
-            first = self.select_backend(key)
+            first, reason = self.select_backend(key)
             headers = forwarded_headers(request.headers, omit=("host", "content-length"))
-            response = await self.forward(first, request, body, headers)
+            if event is not None:
+                headers = [(name, value) for name, value in headers if name.lower() != "x-request-id"]
+                headers.append(("X-Request-Id", event["id"]))
+                event.update(upload_and_selection_s=time.time() - event["start_ts"], router_queue_s=0)
+            response = await self.forward(first, request, body, headers, event, reason)
             if response is not None:
                 return response
             # A connector failure happens before the request is sent.
             for backend in sorted((item for item in self.backends if item is not first), key=LOAD):
-                response = await self.forward(backend, request, body, headers)
+                response = await self.forward(backend, request, body, headers, event, "connector_retry")
                 if response is not None:
                     return response
             return error_response(502, "No inference backend reachable")
         finally:
             self.in_flight -= 1
 
-    async def forward(self, backend, request, body, headers) -> web.StreamResponse | None:
+    async def forward(self, backend, request, body, headers, event, reason) -> web.StreamResponse | None:
         backend.in_flight += 1
         backend.requests += 1
         downstream = None
+        attempt = None
+        if event is not None:
+            attempt = {**event, "backend": backend.url, "reason": reason, "dispatch_ts": time.time(),
+                       "backend_in_flight": backend.in_flight}
         try:
             url = URL(backend.url + request.rel_url.raw_path_qs, encoded=True)
             async with self.session.request(
@@ -152,8 +193,15 @@ class Router:
                     status=upstream.status,
                     headers=forwarded_headers(upstream.headers),
                 )
+                if attempt is not None:
+                    attempt.update(status=upstream.status, headers_ts=time.time(),
+                                   upstream_request_id=upstream.headers.get("X-Request-Id"))
+                buffer = bytearray() if attempt is not None and upstream.content_type == "text/event-stream" else None
                 await downstream.prepare(request)
                 async for data in upstream.content.iter_any():
+                    if buffer is not None and first_token(buffer, data):
+                        attempt["ttft_s"] = time.time() - attempt["start_ts"]
+                        buffer = None
                     await downstream.write(data)
                 await downstream.write_eof()
                 if upstream.status >= 400:
@@ -163,11 +211,17 @@ class Router:
                 return downstream
         except asyncio.CancelledError:
             backend.cancelled += 1
+            if attempt is not None:
+                attempt["outcome"] = "client_cancelled"
             raise
         except ClientConnectorError:
             backend.errors += 1
+            if attempt is not None:
+                attempt["outcome"] = "connect_failed"
             return None
         except (ClientError, OSError, asyncio.TimeoutError) as exc:
+            if attempt is not None:
+                attempt["outcome"] = type(exc).__name__
             transport = request.transport
             if transport is None or transport.is_closing():
                 backend.cancelled += 1
@@ -179,6 +233,8 @@ class Router:
             return error_response(502, "Inference backend request failed")
         finally:
             backend.in_flight -= 1
+            if attempt is not None:
+                self.log_event({**attempt, "end_ts": time.time()})
 
     async def backend_healthy(self, backend: Backend) -> bool:
         try:

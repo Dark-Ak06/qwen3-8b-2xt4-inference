@@ -1,6 +1,8 @@
 import asyncio
 import json
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +56,19 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.get("/v1/models") as response:
             self.assertEqual(response.status, 200)
             self.assertEqual((await response.json())["data"][0]["id"], "qwen3-8b")
+
+    async def test_diagnostic_event_tracks_sticky_request_and_first_token(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "events.jsonl"
+            await self.start_stack(ROUTER_EVENT_LOG=str(path))
+            async with self.client.post(CHAT, json={"messages": MESSAGES, "stream": True, "max_tokens": 2}) as response:
+                self.assertIn(b"data: [DONE]", await response.read())
+            event = json.loads(path.read_text())
+            self.assertEqual(event["reason"], "sticky_hit")
+            self.assertEqual(event["status"], 200)
+            self.assertEqual(event["router_queue_s"], 0)
+            self.assertGreaterEqual(event["ttft_s"], 0)
+            self.assertTrue(event["id"])
 
     async def test_stream_and_non_stream_usage_and_exact_max_tokens(self):
         await self.start_stack()

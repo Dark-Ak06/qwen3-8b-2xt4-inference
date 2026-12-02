@@ -162,6 +162,9 @@ for ((id = 0; id < REPLICA_COUNT; id++)); do
     if ((eagle_enabled[id])); then
         args+=("${speculative_args[@]}")
     fi
+    if [[ -n ${ROUTER_EVENT_LOG:-} ]]; then
+        args+=(--enable-request-id-headers)
+    fi
     CUDA_VISIBLE_DEVICES=${gpu_devices[id]} setsid "$python" -u -m vllm.entrypoints.cli.main serve "$MODEL_DIR" \
         "${args[@]}" </dev/null >"$log" 2>&1 &
     pids+=("$!")
