@@ -57,6 +57,8 @@ def config_for(name):
         raise ValueError(f"Invalid scheduler limits in {name}")
     if not config["scenarios"] or set(config["scenarios"]) - {"S2", "S4"}:
         raise ValueError(f"Invalid screening scenarios in {name}")
+    if "gpu_mem_util" in config and config["gpu_mem_util"] not in (0.90, 0.93, 0.95):
+        raise ValueError(f"Unsupported GPU memory target in {name}")
     return config
 
 
@@ -173,6 +175,8 @@ def profiled_launch(launch, config):
         args = ast.literal_eval(line.split("non-default args: ", 1)[1])
         if any(args.get(key) != config[key] for key in ("max_num_seqs", "max_num_batched_tokens")):
             raise RuntimeError(f"Replica {index} scheduler limits differ from the experiment.")
+        if "gpu_mem_util" in config and args.get("gpu_memory_utilization") != config["gpu_mem_util"]:
+            raise RuntimeError(f"Replica {index} memory target differs from the experiment.")
         tokens = int(capacity[1].replace(",", ""))
         if tokens < args["max_model_len"]:
             raise RuntimeError(f"Replica {index} has insufficient KV capacity for the configured context.")
@@ -180,6 +184,25 @@ def profiled_launch(launch, config):
                          "kernel_lines": [line for line in log.splitlines() if "Using " in line
                                           and ("backend" in line or "Kernel" in line)]})
     return profiles
+
+
+def check_headroom(gpus, minimum_mib, samples_path=None):
+    totals = {row[0]: int(row[-2]) for row in gpus}
+    peak = {row[0]: int(row[-1]) for row in gpus}
+    if samples_path is not None:
+        with samples_path.open(newline="", encoding="utf-8") as stream:
+            seen = set()
+            for sample in csv.DictReader(stream):
+                index = sample["gpu_index"]
+                if index in totals and sample["memory_used_mib"]:
+                    peak[index] = max(peak[index], int(sample["memory_used_mib"]))
+                    seen.add(index)
+        if seen != set(totals):
+            raise RuntimeError("GPU memory telemetry is missing for at least one card.")
+    available = {index: total - peak[index] for index, total in totals.items()}
+    if any(value < minimum_mib for value in available.values()):
+        raise RuntimeError(f"GPU memory headroom below {minimum_mib} MiB: {available}.")
+    return available
 
 
 def rows_for_run(path, official):
@@ -288,6 +311,8 @@ def experiment(name, output, scratch, scenario=None, full=False):
                    START_FOREGROUND="1", START_LOG_DIR=str(launch), ROUTER_EVENT_LOG=str(launch / "router_events.jsonl"),
                    GPU_DEVICES=",".join(row[1] for row in initial), WHEELS_DIR="",
                    MAX_NUM_SEQS=str(config["max_num_seqs"]), MAX_NUM_BATCHED_TOKENS=str(config["max_num_batched_tokens"]))
+        if "gpu_mem_util" in config:
+            env["GPU_MEM_UTIL"] = str(config["gpu_mem_util"])
         run_logged([python, "-m", "pip", "install", "wrapt", "pyarrow"], output / "dependencies.log", env, 240)
         started = time.monotonic()
         server = spawn(["bash", "scripts/start.sh"], launch / "startup.log", env)
@@ -295,8 +320,9 @@ def experiment(name, output, scratch, scenario=None, full=False):
         ready = gpu_state()
         write_json(launch / "ready.json", {"seconds_to_health": time.monotonic() - started, "gpus": ready,
                                           "profiles": profiled_launch(launch, config)})
-        if any(int(row[-2]) - int(row[-1]) < 512 for row in ready):
-            raise RuntimeError("Less than 512 MiB free on a GPU after profiling. Review startup logs.")
+        screening_h3 = "gpu_mem_util" in config
+        minimum_mib = 768 if screening_h3 else 512
+        check_headroom(ready, minimum_mib)
         run_logged([python, "-m", "pip", "freeze"], output / "installed_packages.log", env, 30)
         run_logged([python, "-m", "pip", "check"], output / "dependency_check.log", env, 30)
         selected = run_path(str(ROOT / "organizers/score.py"))
@@ -317,7 +343,10 @@ def experiment(name, output, scratch, scenario=None, full=False):
                 finally:
                     stop.set()
                     collector.result()
-            rows.extend({"experiment": name, **row} for row in rows_for_run(output / "benchmark" / group, selected))
+            benchmark = output / "benchmark" / group
+            rows.extend({"experiment": name, **row} for row in rows_for_run(benchmark, selected))
+            if screening_h3:
+                check_headroom(ready, minimum_mib, benchmark / "gpu_util.csv")
         verify_organizers()
     except BaseException as exc:
         failure = exc
@@ -358,7 +387,7 @@ def experiment(name, output, scratch, scenario=None, full=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("experiment", choices=[f"H2.{n}" for n in range(6)])
+    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[23].*.json")))
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--scenario", choices=("S2", "S4"))
     selection.add_argument("--full", action="store_true")

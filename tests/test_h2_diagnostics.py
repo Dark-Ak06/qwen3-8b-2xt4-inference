@@ -11,7 +11,7 @@ from threading import Event, Thread
 import unittest
 import zipfile
 
-from scripts.h2_experiment import ROOT, archive, config_for, profiled_launch, run_logged
+from scripts.h2_experiment import ROOT, archive, check_headroom, config_for, profiled_launch, run_logged
 from scripts.h2_metrics import capture
 from server.router import first_token
 
@@ -23,6 +23,31 @@ class H2DiagnosticsTests(unittest.TestCase):
         for index, (sequences, batch, scenarios) in enumerate(expected):
             self.assertEqual(config_for(f"H2.{index}"), dict(max_num_seqs=sequences,
                              max_num_batched_tokens=batch, scenarios=scenarios))
+
+    def test_h3_settings_change_only_one_scheduling_knob(self):
+        expected = [(48, .90, "S4"), (64, .90, "S4"), (32, .93, "S2"), (32, .95, "S2")]
+        control = config_for("H2.1")
+        for number, (sequences, memory, scenario) in enumerate(expected, 1):
+            case = config_for(f"H3.{number}")
+            self.assertEqual(case["max_num_batched_tokens"], control["max_num_batched_tokens"])
+            self.assertEqual((case["max_num_seqs"], case["gpu_mem_util"], case["scenarios"]),
+                             (sequences, memory, [scenario]))
+            self.assertEqual(sum((sequences != control["max_num_seqs"], memory != .90)), 1)
+
+    def test_h3_headroom_uses_peak_samples_and_requires_both_gpus(self):
+        ready = [["0", "15360", "14200"], ["1", "15360", "14300"]]
+        self.assertEqual(check_headroom(ready, 768), {"0": 1160, "1": 1060})
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "gpu_util.csv"
+            header = "gpu_index,memory_used_mib\n"
+            path.write_text(header + "0,14400\n1,14400\n0,14500\n")
+            self.assertEqual(check_headroom(ready, 768, path), {"0": 860, "1": 960})
+            path.write_text(header + "0,14400\n1,14600\n")
+            with self.assertRaisesRegex(RuntimeError, "below 768"):
+                check_headroom(ready, 768, path)
+            path.write_text(header + "0,14400\n1,\n")
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                check_headroom(ready, 768, path)
 
     def test_sse_first_content_handles_split_chunks(self):
         buffer = bytearray()

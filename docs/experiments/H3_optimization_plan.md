@@ -1,0 +1,49 @@
+# H3 optimization on two Tesla T4s
+
+[Seven-run H2 analysis](H2_complete_analysis.md) and [comparison CSV](experiment_comparison.csv) establish the screening reference. H2.1 is the first full-validation candidate. Run public Quality and full S3, S1, S2, S4 on that single configuration before exploring higher memory or concurrency. Preserve that run and the prior FP16 TP2 fallback. If H2.1 fails any gate, retain FP16 and treat H2.3 as another candidate requiring full validation. An isolated S2/S4 result cannot establish a fallback score.
+
+## Ranked hypotheses
+
+Impact describes expected scope and direction of a successful experiment. The available archives cannot quantify its official score impact. Time estimates include a warm restart and the relevant screen.
+
+| Rank | Hypothesis and evidence | Expected impact | Risk | GPU time | Confidence |
+|---:|---|---|---|---|---|
+| 1 | Increase the memory target at fixed 32 sequences and 2,048 tokens. S2 reaches 97.50–100% KV with queues despite only 12–13 running per replica. Verify that actual available KV tokens rise before crediting a gain. | High for S2, potentially S1 | Medium at .93, higher at .95 | 7–14 min each | Medium |
+| 2 | Test 48 then conditionally 64 sequences at .90. S4 hit 32 but had at most one waiter. Larger batches may improve completions before the deadline or slow each request's decode. The router cap remains 64 globally, so per-replica 64 can have little opportunity to matter. | Low to medium for S4/S1 | Medium | 4–6 min each | Medium-low |
+| 3 | Revisit chunked prefill scheduling at a fixed batch budget. The 4,096 and 8,192 budgets alone failed to improve S2. A single long-prefill cap or admission watermark might limit decode interference or preemptions. | Medium for S2 | Medium | 7–14 min per setting | Medium-low |
+| 4 | Try per-token-head INT8 KV as a capacity probe if memory alone stalls. It could free substantially more cache space. Decode overhead and Quality need dedicated tests. | High upside for S2 | High | 7–14 min plus Quality/full validation | Medium-low for fit, low for net gain |
+| 5 | Test token-aware routing if traces show sustained uneven work at similar request counts. Estimate token cost from the request and predicted remaining work and preserve sticky prefix affinity. Measure tokenizer CPU cost and compare against the same scheduler settings. | Medium for S2/S4 | Medium-high | At least one matched screen per scenario | Low from H2, which reports 31/33 S2 dispatches |
+| 6 | Measure CUDA Graph capture choices. Graphs currently take 2–4 s and 0.08–0.11 GiB per card. Try a smaller capture envelope only if profiles show startup or memory is limiting. Compare decode replay and steady-state performance. | Low for score given current evidence | Medium | Cold startup plus 4–6 min S4 | Medium for current cost, low for throughput gain |
+| 7 | Probe prompt-only n-gram speculation with speculative token count small and bounded. Consider S3 first because it is single-stream; measure acceptance and overhead before broader work. | Low to medium for S3 | Medium | 6–9 min S3 | Low for this workload |
+| 8 | Compare a Turing-eligible attention or INT4 kernel only if profiling points to kernel service time. Use the same checkpoint when kernel selection permits and verify selected paths in logs. | Uncertain, potentially cross-scenario | Medium-high | Startup plus matched screens | Low |
+| 9 | Inspect EAGLE3 only after checking an organizer-permitted Qwen3-8B-compatible draft, tokenizer compatibility, actual SM75 target/draft support and memory fit. | Potential S3/S4 gain if acceptance is high | High | Startup, S3/S4, Quality and full validation | Low |
+| 10 | Consider a compatible GPTQ INT4 or another allowed quantized checkpoint only after verifying provenance, version, licensing, hardware compatibility and exact runtime kernel. Evaluate public Quality early. | Uncertain, potentially broad | High | Checkpoint setup, Quality, screens and full validation | Low |
+
+## Turing and vLLM 0.34.0 checks
+
+- **Runtime proven:** Qwen3-8B-AWQ with FP16 activations, TRITON_ATTN, MarlinLinearKernel, chunked prefill and the default KV dtype ran across all seven archives. FP16 KV is the conservative baseline. The pinned platform rejects BF16 activations below SM80. The native FP8 capability check requires SM89. Backend eligibility for compressed KV storage is separate from native FP8 arithmetic. [Pinned CUDA platform](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/platforms/cuda.py)
+- **Alternative KV storage:** The pinned Triton backend lists per-token-head INT8 and INT4 as supported and has no blanket capability minimum. Its kernel dequantizes INT8 into the query dtype and applies per-head scales. This makes INT8 with FP16 activations the first compressed-cache probe. Backend eligibility and source review do not establish successful SM75 JIT, numerical Quality, or speed. FP8 storage options require checking their exact conversion paths on SM75. NVFP4 and BF16 paths requiring newer hardware are outside this matrix. [Pinned Triton backend](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/attention/backends/triton_attn.py) · [Pinned dequantization kernel](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/attention/ops/triton_unified_attention.py)
+- **Attention and INT4:** The standard FlashAttention 2/3/4 entries and FlashInfer native CUDA decoder entry have compute capability requirements above SM75. FLEX_ATTENTION is listed as eligible with FP16 and uncompressed KV, subject to profiling this model and runner. The versioned quantization table lists AWQ, GPTQ and some Marlin weight-only paths on Turing, with a specific MXFP4 exception. A `--linear-backend` override can fall back for unsupported layers, so check kernel names. [Attention backend matrix](https://docs.vllm.ai/en/v0.34.0/design/attention_backends/) · [Quantization support](https://docs.vllm.ai/en/v0.34.0/features/quantization/) · [AWQ dispatch source](https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/layers/quantization/auto_awq.py)
+- **Scheduler and graphs:** Changing `max_num_batched_tokens` changes the work budget per step, not the number of cache blocks directly. Keep chunked prefill enabled for the initial matrix. Full-input reservation and watermark are separate v0.34.0 controls. If testing graphs, use the active runner's capture settings and compare measured cache capacity and replay behavior. Legacy graph flags and V2 settings differ. [Scheduler and graph CLI](https://docs.vllm.ai/en/v0.34.0/cli/serve/) · [Graph design](https://docs.vllm.ai/en/v0.34.0/design/cuda_graphs/)
+- **Speculation:** v0.34.0 supports prompt lookup with `ngram` and model-based `eagle3`. Prompt-only lookup uses the current request's prompt and requires no extra draft weights. Exclude cross-request prediction corpora. EAGLE3 support in the CLI does not establish that a matching draft and all its kernels work on these T4s. Neither path is enabled in H3. [N-gram option](https://docs.vllm.ai/en/v0.34.0/features/speculative_decoding/n_gram/) · [Speculation guide](https://docs.vllm.ai/en/v0.34.0/features/speculative_decoding/)
+
+## Executable matrix and order
+
+All candidates keep 2,048 batched tokens, FP16 KV, the 8,192 context, the same AWQ weights and routing. Memory utilization below is a vLLM memory target. GPU activity requirements are evaluated separately.
+
+| Order | Experiment | Sequences per replica | Memory target | Run | Decision |
+|---|---|---:|---:|---|---|
+| 1 | H2.1 | 32 | .90 | Full with Quality | Archive the official complete run early. |
+| 2 | H3.3 | 32 | .93 | S2 | Compare with H2.1 S2. Proceed if KV capacity and goodput improve with stable tails. |
+| 3 | H3.4 | 32 | .95 | S2, conditional | Run only with clean profiling and useful H3.3 results. |
+| 4 | H3.1 | 48 | .90 | S4 | Compare completions, decode tails, and utilization against H2.1. |
+| 5 | H3.2 | 64 | .90 | S4, conditional | Run only if 48 improved and traces indicate the limit still matters. |
+| 6 | Strongest single config | As screened | As screened | Full with Quality | Measure official score, quality and utilization. Verify gains across all four scenarios. |
+
+H3 configurations require at least **768 MiB physical headroom per card** at readiness and across recorded benchmark samples. Missing per-card VRAM measurements fail the H3 gate. vLLM still profiles buffers and graph capture at startup. This gate does not guarantee freedom from sampling-blind transients or startup OOM. Verify each replica's actual scheduler and memory settings and compare available KV tokens. H2.1 and all original fallbacks retain their existing config and readiness gates.
+
+Use the archived isolated H2.1 runs as a first comparison. A full H2.1 run includes earlier scenarios and can have a different prefix-cache state. If a gain is close to run variability, repeat only the relevant H2.1 screen on the same Kaggle hardware and use independently started engines for the matched pair.
+
+Budget **23–30 min** per full run, **7–14 min** per S2 screen, and **4–6 min** per S4 screen. Early full validation, H3.3 S2, H3.1 S4 and one finalist full run total **57–80 min warm**. Optional .95 and 64 screens add **11–20 min**. Allow extra time for cold dependencies and failed profiles. If GPU time is tight, prioritize the early full baseline and S2 memory probe.
+
+After a full pass at +20 or +30, keep that validated stack as a fallback and continue to test the largest measured bottleneck. Change a single major variable relative to that fallback. Combining useful knobs requires a distinct configuration and a new complete validation. Stop when repeated matched comparisons find no material gain or the remaining GPU budget cannot justify another probe. Keep the official floor, public Quality target, per-GPU utilization limits and organizer rules as promotion criteria throughout.

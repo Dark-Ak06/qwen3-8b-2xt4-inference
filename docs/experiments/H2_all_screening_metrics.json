@@ -1,0 +1,881 @@
+[
+  {
+    "experiment": "H2.0",
+    "scenario": "S4",
+    "archive": "H2.0-20261202T111724Z-5319c57d.zip",
+    "sha256": "9fb9ec1a51f25235148604350c86836e3ab8ab22ca22dbc48865f071849731b9",
+    "sidecar_verified": true,
+    "commit": "bc05192cbe40f6ee988073819e87303e62a7a148",
+    "startup_s": 412.522010931,
+    "end_minus_start_s": 135.65789794921875,
+    "stats": {
+      "requests": 159,
+      "ok_in_window": 130,
+      "good": 52,
+      "window_s": 120.0,
+      "goodput_per_min": 26.0,
+      "errors": 0,
+      "statuses": {
+        "ok": 159
+      },
+      "ttft_p50": 8.6973,
+      "ttft_p95": 25.3034,
+      "tpot_p50": 0.08092,
+      "tpot_p95": 0.08916,
+      "e2e_p50": 31.4506,
+      "e2e_p95": 53.435,
+      "out_tok_per_s": 306.9916666666667
+    },
+    "router": {
+      "http://127.0.0.1:8002": 85,
+      "http://127.0.0.1:8001": 74
+    },
+    "timeouts": 0,
+    "routing_reasons": {
+      "sticky_hit": 139,
+      "idle_preference": 1,
+      "sticky_capacity_fallback": 19
+    },
+    "config": {
+      "max_num_seqs": 16,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "attention_backend": "TRITON_ATTN",
+      "quantization": "awq",
+      "dtype": "half",
+      "enable_chunked_prefill": true
+    },
+    "sla": {
+      "good": 52,
+      "ttft": 78,
+      "outside_window": 29
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "scrapes": 27,
+        "kv_capacity": 44032,
+        "waiting": 17.0,
+        "running": 16.0,
+        "kv_peak_pct": 20.669577874818046,
+        "preemptions": 0.0,
+        "prompt_tok_s": 144.65030748944721,
+        "gen_tok_s": 172.8880782309394,
+        "prefix_hit_pct": 47.70142114191952,
+        "gpu_pct": 98.33333333333333,
+        "peak_mib": 12471,
+        "headroom_mib": 2889,
+        "phases": {
+          "queue": {
+            "mean_s": 11.925229154445955,
+            "completions": 74.0
+          },
+          "prefill": {
+            "mean_s": 0.41411980949998745,
+            "completions": 74.0
+          },
+          "decode": {
+            "mean_s": 23.81025147800001,
+            "completions": 74.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 2 secs, took 0.08 GiB"
+        ]
+      },
+      {
+        "replica": 1,
+        "scrapes": 27,
+        "kv_capacity": 44032,
+        "waiting": 16.0,
+        "running": 16.0,
+        "kv_peak_pct": 18.92285298398836,
+        "preemptions": 0.0,
+        "prompt_tok_s": 164.16450267324083,
+        "gen_tok_s": 180.39480445566696,
+        "prefix_hit_pct": 51.06617141284909,
+        "gpu_pct": 98.33333333333333,
+        "peak_mib": 12473,
+        "headroom_mib": 2887,
+        "phases": {
+          "queue": {
+            "mean_s": 9.473938038176469,
+            "completions": 85.0
+          },
+          "prefill": {
+            "mean_s": 0.39061338634117365,
+            "completions": 85.0
+          },
+          "decode": {
+            "mean_s": 20.2388985364353,
+            "completions": 85.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 2 secs, took 0.08 GiB"
+        ]
+      }
+    ]
+  },
+  {
+    "experiment": "H2.1",
+    "scenario": "S4",
+    "archive": "H2.1-20261202T113907Z-4b1345ac.zip",
+    "sha256": "56d2a33ba5460d7759a18008d3d53e094304e9c91746eadfa45de48e585c1075",
+    "sidecar_verified": true,
+    "commit": "bc05192cbe40f6ee988073819e87303e62a7a148",
+    "startup_s": 114.36089021900011,
+    "end_minus_start_s": 128.69585037231445,
+    "stats": {
+      "requests": 153,
+      "ok_in_window": 145,
+      "good": 143,
+      "window_s": 120.0,
+      "goodput_per_min": 71.5,
+      "errors": 0,
+      "statuses": {
+        "ok": 153
+      },
+      "ttft_p50": 0.4722,
+      "ttft_p95": 1.3073,
+      "tpot_p50": 0.11863,
+      "tpot_p95": 0.1407,
+      "e2e_p50": 28.9788,
+      "e2e_p95": 57.2319,
+      "out_tok_per_s": 344.25
+    },
+    "router": {
+      "http://127.0.0.1:8002": 81,
+      "http://127.0.0.1:8001": 72
+    },
+    "timeouts": 0,
+    "routing_reasons": {
+      "sticky_hit": 129,
+      "idle_preference": 1,
+      "sticky_capacity_fallback": 23
+    },
+    "config": {
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "attention_backend": "TRITON_ATTN",
+      "quantization": "awq",
+      "dtype": "half",
+      "enable_chunked_prefill": true
+    },
+    "sla": {
+      "good": 143,
+      "ttft": 2,
+      "outside_window": 8
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "scrapes": 25,
+        "kv_capacity": 44032,
+        "waiting": 1.0,
+        "running": 32.0,
+        "kv_peak_pct": 34.49781659388647,
+        "preemptions": 0.0,
+        "prompt_tok_s": 155.10436448035608,
+        "gen_tok_s": 178.92042173522407,
+        "prefix_hit_pct": 46.31826979718926,
+        "gpu_pct": 97.73333333333333,
+        "peak_mib": 12499,
+        "headroom_mib": 2861,
+        "phases": {
+          "queue": {
+            "mean_s": 0.10428812506944496,
+            "completions": 72.0
+          },
+          "prefill": {
+            "mean_s": 0.4720483297916726,
+            "completions": 72.0
+          },
+          "decode": {
+            "mean_s": 32.590675453347224,
+            "completions": 72.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      },
+      {
+        "replica": 1,
+        "scrapes": 25,
+        "kv_capacity": 44032,
+        "waiting": 0.0,
+        "running": 32.0,
+        "kv_peak_pct": 33.04221251819504,
+        "preemptions": 0.0,
+        "prompt_tok_s": 159.41424338345502,
+        "gen_tok_s": 187.68048037021296,
+        "prefix_hit_pct": 52.39121068504955,
+        "gpu_pct": 97.5,
+        "peak_mib": 12557,
+        "headroom_mib": 2803,
+        "phases": {
+          "queue": {
+            "mean_s": 1.411041975143796e-05,
+            "completions": 81.0
+          },
+          "prefill": {
+            "mean_s": 0.4497280880864281,
+            "completions": 81.0
+          },
+          "decode": {
+            "mean_s": 28.30290381833333,
+            "completions": 81.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      }
+    ]
+  },
+  {
+    "experiment": "H2.1",
+    "scenario": "S2",
+    "archive": "H2.1-20261202T122008Z-1e801c3e.zip",
+    "sha256": "9e3ee282dceeedbcbad3d6aa4915bb28a8864f5f95cf95424f4c2ac27befd363",
+    "sidecar_verified": false,
+    "commit": "eb896187a72ab322e61cab6117b3f9b8f59719e3",
+    "startup_s": 111.35131651099982,
+    "end_minus_start_s": 277.6453354358673,
+    "stats": {
+      "requests": 64,
+      "ok_in_window": 64,
+      "good": 29,
+      "window_s": 600.0,
+      "goodput_per_min": 2.9,
+      "errors": 0,
+      "statuses": {
+        "ok": 64
+      },
+      "ttft_p50": 142.5572,
+      "ttft_p95": 257.2652,
+      "tpot_p50": 1.51785,
+      "tpot_p95": 1.96607,
+      "e2e_p50": 231.3002,
+      "e2e_p95": 276.9309,
+      "out_tok_per_s": 5.845
+    },
+    "router": {
+      "http://127.0.0.1:8002": 33,
+      "http://127.0.0.1:8001": 31
+    },
+    "timeouts": 0,
+    "routing_reasons": {
+      "sticky_hit": 57,
+      "idle_preference": 1,
+      "sticky_capacity_fallback": 6
+    },
+    "config": {
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 2048,
+      "gpu_memory_utilization": 0.9,
+      "attention_backend": "TRITON_ATTN",
+      "quantization": "awq",
+      "dtype": "half",
+      "enable_chunked_prefill": true
+    },
+    "sla": {
+      "good": 29,
+      "e2e": 35
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "scrapes": 55,
+        "kv_capacity": 44032,
+        "waiting": 29.0,
+        "running": 13.0,
+        "kv_peak_pct": 100.0,
+        "preemptions": 2.0,
+        "prompt_tok_s": 396.27098843421743,
+        "gen_tok_s": 6.4553846203675,
+        "prefix_hit_pct": 3.352964555407017,
+        "gpu_pct": 97.75451263537906,
+        "peak_mib": 12649,
+        "headroom_mib": 2711,
+        "phases": {
+          "queue": {
+            "mean_s": 117.22173831025808,
+            "completions": 31.0
+          },
+          "prefill": {
+            "mean_s": 13.557418646290296,
+            "completions": 31.0
+          },
+          "decode": {
+            "mean_s": 76.6008276146452,
+            "completions": 31.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      },
+      {
+        "replica": 1,
+        "scrapes": 55,
+        "kv_capacity": 44032,
+        "waiting": 31.0,
+        "running": 12.0,
+        "kv_peak_pct": 98.68995633187772,
+        "preemptions": 1.0,
+        "prompt_tok_s": 427.8841494849837,
+        "gen_tok_s": 5.96654893336255,
+        "prefix_hit_pct": 0.0,
+        "gpu_pct": 99.63898916967509,
+        "peak_mib": 12645,
+        "headroom_mib": 2715,
+        "phases": {
+          "queue": {
+            "mean_s": 126.37456189993938,
+            "completions": 33.0
+          },
+          "prefill": {
+            "mean_s": 12.730052692030279,
+            "completions": 33.0
+          },
+          "decode": {
+            "mean_s": 72.26992222045456,
+            "completions": 33.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      }
+    ]
+  },
+  {
+    "experiment": "H2.2",
+    "scenario": "S4",
+    "archive": "H2.2-20261202T120123Z-4293db65.zip",
+    "sha256": "290a32772963260fc29c520fe8685156cb19aed6cea829c99604d69ac174800a",
+    "sidecar_verified": true,
+    "commit": "eb896187a72ab322e61cab6117b3f9b8f59719e3",
+    "startup_s": 657.620470517,
+    "end_minus_start_s": 130.41796326637268,
+    "stats": {
+      "requests": 159,
+      "ok_in_window": 147,
+      "good": 146,
+      "window_s": 120.0,
+      "goodput_per_min": 73.0,
+      "errors": 0,
+      "statuses": {
+        "ok": 159
+      },
+      "ttft_p50": 0.4542,
+      "ttft_p95": 1.1648,
+      "tpot_p50": 0.11728,
+      "tpot_p95": 0.13418,
+      "e2e_p50": 28.5302,
+      "e2e_p95": 56.1802,
+      "out_tok_per_s": 345.95
+    },
+    "router": {
+      "http://127.0.0.1:8002": 84,
+      "http://127.0.0.1:8001": 75
+    },
+    "timeouts": 0,
+    "routing_reasons": {
+      "sticky_hit": 137,
+      "idle_preference": 1,
+      "sticky_capacity_fallback": 21
+    },
+    "config": {
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 4096,
+      "gpu_memory_utilization": 0.9,
+      "attention_backend": "TRITON_ATTN",
+      "quantization": "awq",
+      "dtype": "half",
+      "enable_chunked_prefill": true
+    },
+    "sla": {
+      "good": 146,
+      "ttft": 1,
+      "outside_window": 12
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "scrapes": 26,
+        "kv_capacity": 43520,
+        "waiting": 1.0,
+        "running": 32.0,
+        "kv_peak_pct": 35.3460972017673,
+        "preemptions": 0.0,
+        "prompt_tok_s": 160.39616025503662,
+        "gen_tok_s": 181.6596512255048,
+        "prefix_hit_pct": 45.73160829318465,
+        "gpu_pct": 98.33333333333333,
+        "peak_mib": 12439,
+        "headroom_mib": 2921,
+        "phases": {
+          "queue": {
+            "mean_s": 0.05600281046667533,
+            "completions": 75.0
+          },
+          "prefill": {
+            "mean_s": 0.45645560627999504,
+            "completions": 75.0
+          },
+          "decode": {
+            "mean_s": 32.175411751493336,
+            "completions": 75.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      },
+      {
+        "replica": 1,
+        "scrapes": 26,
+        "kv_capacity": 43520,
+        "waiting": 0.0,
+        "running": 31.0,
+        "kv_peak_pct": 32.842415316642125,
+        "preemptions": 0.0,
+        "prompt_tok_s": 161.95745489602874,
+        "gen_tok_s": 186.17307435615612,
+        "prefix_hit_pct": 52.383752381400384,
+        "gpu_pct": 98.33333333333333,
+        "peak_mib": 12441,
+        "headroom_mib": 2919,
+        "phases": {
+          "queue": {
+            "mean_s": 0.0014254455595267331,
+            "completions": 84.0
+          },
+          "prefill": {
+            "mean_s": 0.4094875054642814,
+            "completions": 84.0
+          },
+          "decode": {
+            "mean_s": 27.755350020999998,
+            "completions": 84.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      }
+    ]
+  },
+  {
+    "experiment": "H2.2",
+    "scenario": "S2",
+    "archive": "H2.2-20261202T122930Z-71b15d40.zip",
+    "sha256": "7a70c36511319d487f20733029992425248ceff141365092743dca1908dac882",
+    "sidecar_verified": true,
+    "commit": "eb896187a72ab322e61cab6117b3f9b8f59719e3",
+    "startup_s": 82.25936975199988,
+    "end_minus_start_s": 278.412987947464,
+    "stats": {
+      "requests": 64,
+      "ok_in_window": 64,
+      "good": 26,
+      "window_s": 600.0,
+      "goodput_per_min": 2.6,
+      "errors": 0,
+      "statuses": {
+        "ok": 64
+      },
+      "ttft_p50": 141.7331,
+      "ttft_p95": 256.5968,
+      "tpot_p50": 1.54567,
+      "tpot_p95": 2.32564,
+      "e2e_p50": 228.5956,
+      "e2e_p95": 277.6943,
+      "out_tok_per_s": 5.845
+    },
+    "router": {
+      "http://127.0.0.1:8002": 33,
+      "http://127.0.0.1:8001": 31
+    },
+    "timeouts": 0,
+    "routing_reasons": {
+      "sticky_hit": 57,
+      "sticky_capacity_fallback": 6,
+      "idle_preference": 1
+    },
+    "config": {
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 4096,
+      "gpu_memory_utilization": 0.9,
+      "attention_backend": "TRITON_ATTN",
+      "quantization": "awq",
+      "dtype": "half",
+      "enable_chunked_prefill": true
+    },
+    "sla": {
+      "good": 26,
+      "e2e": 38
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "scrapes": 56,
+        "kv_capacity": 46080,
+        "waiting": 28.0,
+        "running": 13.0,
+        "kv_peak_pct": 97.49652294853965,
+        "preemptions": 0.0,
+        "prompt_tok_s": 389.0664800705194,
+        "gen_tok_s": 6.338020811646373,
+        "prefix_hit_pct": 3.352964555407017,
+        "gpu_pct": 96.4748201438849,
+        "peak_mib": 13309,
+        "headroom_mib": 2051,
+        "phases": {
+          "queue": {
+            "mean_s": 113.76652330593548,
+            "completions": 31.0
+          },
+          "prefill": {
+            "mean_s": 16.32794323229032,
+            "completions": 31.0
+          },
+          "decode": {
+            "mean_s": 78.2407626825484,
+            "completions": 31.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      },
+      {
+        "replica": 1,
+        "scrapes": 56,
+        "kv_capacity": 46080,
+        "waiting": 30.0,
+        "running": 13.0,
+        "kv_peak_pct": 99.72183588317107,
+        "preemptions": 2.0,
+        "prompt_tok_s": 420.1341595371829,
+        "gen_tok_s": 5.811205537391854,
+        "prefix_hit_pct": 0.0,
+        "gpu_pct": 99.3021582733813,
+        "peak_mib": 13291,
+        "headroom_mib": 2069,
+        "phases": {
+          "queue": {
+            "mean_s": 123.29303548000001,
+            "completions": 33.0
+          },
+          "prefill": {
+            "mean_s": 16.803642154060594,
+            "completions": 33.0
+          },
+          "decode": {
+            "mean_s": 74.98200953300001,
+            "completions": 33.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      }
+    ]
+  },
+  {
+    "experiment": "H2.3",
+    "scenario": "S2",
+    "archive": "H2.3-20261202T123859Z-fb4160ea.zip",
+    "sha256": "1ea8739c1a68593d644f97a10fce1e74792324372119c5edcdb5724cf7c7824d",
+    "sidecar_verified": true,
+    "commit": "eb896187a72ab322e61cab6117b3f9b8f59719e3",
+    "startup_s": 143.40418088399974,
+    "end_minus_start_s": 277.07555627822876,
+    "stats": {
+      "requests": 64,
+      "ok_in_window": 64,
+      "good": 29,
+      "window_s": 600.0,
+      "goodput_per_min": 2.9,
+      "errors": 0,
+      "statuses": {
+        "ok": 64
+      },
+      "ttft_p50": 141.9081,
+      "ttft_p95": 255.1903,
+      "tpot_p50": 1.35369,
+      "tpot_p95": 2.1953,
+      "e2e_p50": 221.4872,
+      "e2e_p95": 276.2627,
+      "out_tok_per_s": 5.845
+    },
+    "router": {
+      "http://127.0.0.1:8002": 33,
+      "http://127.0.0.1:8001": 31
+    },
+    "timeouts": 0,
+    "routing_reasons": {
+      "sticky_hit": 57,
+      "sticky_capacity_fallback": 6,
+      "idle_preference": 1
+    },
+    "config": {
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 8192,
+      "gpu_memory_utilization": 0.9,
+      "attention_backend": "TRITON_ATTN",
+      "quantization": "awq",
+      "dtype": "half",
+      "enable_chunked_prefill": true
+    },
+    "sla": {
+      "good": 29,
+      "e2e": 35
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "scrapes": 56,
+        "kv_capacity": 43008,
+        "waiting": 27.0,
+        "running": 12.0,
+        "kv_peak_pct": 99.55290611028316,
+        "preemptions": 0.0,
+        "prompt_tok_s": 389.06619471240305,
+        "gen_tok_s": 6.338016163068886,
+        "prefix_hit_pct": 3.352964555407017,
+        "gpu_pct": 96.7725631768953,
+        "peak_mib": 13307,
+        "headroom_mib": 2053,
+        "phases": {
+          "queue": {
+            "mean_s": 112.0825057054516,
+            "completions": 31.0
+          },
+          "prefill": {
+            "mean_s": 20.779749950580673,
+            "completions": 31.0
+          },
+          "decode": {
+            "mean_s": 71.51482760283866,
+            "completions": 31.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      },
+      {
+        "replica": 1,
+        "scrapes": 56,
+        "kv_capacity": 43008,
+        "waiting": 29.0,
+        "running": 12.0,
+        "kv_peak_pct": 99.70193740685544,
+        "preemptions": 0.0,
+        "prompt_tok_s": 420.130605797035,
+        "gen_tok_s": 6.094804817025999,
+        "prefix_hit_pct": 0.0,
+        "gpu_pct": 99.27797833935018,
+        "peak_mib": 13289,
+        "headroom_mib": 2071,
+        "phases": {
+          "queue": {
+            "mean_s": 121.80251611542427,
+            "completions": 33.0
+          },
+          "prefill": {
+            "mean_s": 18.97124369006057,
+            "completions": 33.0
+          },
+          "decode": {
+            "mean_s": 70.35809439466667,
+            "completions": 33.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 4 secs, took 0.11 GiB"
+        ]
+      }
+    ]
+  },
+  {
+    "experiment": "H2.3",
+    "scenario": "S4",
+    "archive": "H2.3-20261202T125038Z-0da4e0de.zip",
+    "sha256": "3a6416fa4cdc93eed29f56ffc0c4e3a21d3c3e6092bb9ee4c671c43a1de645c1",
+    "sidecar_verified": true,
+    "commit": "eb896187a72ab322e61cab6117b3f9b8f59719e3",
+    "startup_s": 87.26483521699993,
+    "end_minus_start_s": 126.318772315979,
+    "stats": {
+      "requests": 156,
+      "ok_in_window": 144,
+      "good": 143,
+      "window_s": 120.0,
+      "goodput_per_min": 71.5,
+      "errors": 0,
+      "statuses": {
+        "ok": 156
+      },
+      "ttft_p50": 0.4582,
+      "ttft_p95": 1.0952,
+      "tpot_p50": 0.12029,
+      "tpot_p95": 0.13681,
+      "e2e_p50": 29.7133,
+      "e2e_p95": 56.8862,
+      "out_tok_per_s": 337.7083333333333
+    },
+    "router": {
+      "http://127.0.0.1:8002": 79,
+      "http://127.0.0.1:8001": 77
+    },
+    "timeouts": 0,
+    "routing_reasons": {
+      "sticky_hit": 140,
+      "idle_preference": 1,
+      "sticky_capacity_fallback": 15
+    },
+    "config": {
+      "max_num_seqs": 32,
+      "max_num_batched_tokens": 8192,
+      "gpu_memory_utilization": 0.9,
+      "attention_backend": "TRITON_ATTN",
+      "quantization": "awq",
+      "dtype": "half",
+      "enable_chunked_prefill": true
+    },
+    "sla": {
+      "good": 143,
+      "ttft": 1,
+      "outside_window": 12
+    },
+    "replicas": [
+      {
+        "replica": 0,
+        "scrapes": 26,
+        "kv_capacity": 44544,
+        "waiting": 0.0,
+        "running": 32.0,
+        "kv_peak_pct": 33.81294964028777,
+        "preemptions": 0.0,
+        "prompt_tok_s": 152.74853270666554,
+        "gen_tok_s": 181.09188933072105,
+        "prefix_hit_pct": 49.6333421260881,
+        "gpu_pct": 99.16666666666667,
+        "peak_mib": 12563,
+        "headroom_mib": 2797,
+        "phases": {
+          "queue": {
+            "mean_s": 0.04377633792205711,
+            "completions": 77.0
+          },
+          "prefill": {
+            "mean_s": 0.4258062848701631,
+            "completions": 77.0
+          },
+          "decode": {
+            "mean_s": 31.347133045844167,
+            "completions": 77.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 2 secs, took 0.11 GiB"
+        ]
+      },
+      {
+        "replica": 1,
+        "scrapes": 26,
+        "kv_capacity": 44544,
+        "waiting": 0.0,
+        "running": 32.0,
+        "kv_peak_pct": 32.66187050359712,
+        "preemptions": 0.0,
+        "prompt_tok_s": 164.29908407643907,
+        "gen_tok_s": 178.73065227557709,
+        "prefix_hit_pct": 49.296400533254335,
+        "gpu_pct": 98.33333333333333,
+        "peak_mib": 12587,
+        "headroom_mib": 2773,
+        "phases": {
+          "queue": {
+            "mean_s": 1.070064555750821e-05,
+            "completions": 79.0
+          },
+          "prefill": {
+            "mean_s": 0.4384008565316435,
+            "completions": 79.0
+          },
+          "decode": {
+            "mean_s": 29.3213430976076,
+            "completions": 79.0
+          }
+        },
+        "kernels": [
+          "AttentionBackendEnum.TRITON_ATTN",
+          "MarlinLinearKernel"
+        ],
+        "graph_lines": [
+          "Graph capturing finished in 2 secs, took 0.11 GiB"
+        ]
+      }
+    ]
+  }
+]
