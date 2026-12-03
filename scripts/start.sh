@@ -65,8 +65,11 @@ if [[ -n $MAX_NUM_ACTIVE_SEQS ]]; then
 fi
 if [[ -n $NGRAM_TOKENS ]]; then
     [[ $NGRAM_TOKENS =~ ^[1-9][0-9]*$ ]] || fail 'NGRAM_TOKENS must be a positive integer.'
+    [[ $NGRAM_LOOKUP_MIN =~ ^[1-9][0-9]*$ && $NGRAM_LOOKUP_MAX =~ ^[1-9][0-9]*$ ]] \
+        || fail 'N-gram lookup bounds must be positive integers.'
+    ((NGRAM_LOOKUP_MIN <= NGRAM_LOOKUP_MAX)) || fail 'N-gram lookup minimum cannot exceed the maximum.'
     ((${#eagle_replicas[@]} == 0)) || fail 'N-gram and EAGLE3 cannot be enabled together.'
-    engine_overrides+=(--speculative-config "{\"method\":\"ngram\",\"num_speculative_tokens\":$NGRAM_TOKENS,\"prompt_lookup_min\":2,\"prompt_lookup_max\":4}")
+    engine_overrides+=(--speculative-config "{\"method\":\"ngram\",\"num_speculative_tokens\":$NGRAM_TOKENS,\"prompt_lookup_min\":$NGRAM_LOOKUP_MIN,\"prompt_lookup_max\":$NGRAM_LOOKUP_MAX}")
 fi
 if ((${#eagle_replicas[@]})); then
     [[ -d $EAGLE3_PATH ]] || fail 'Set EAGLE3_PATH to the local draft checkpoint directory.'

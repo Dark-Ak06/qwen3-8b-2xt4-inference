@@ -20,11 +20,12 @@ import time
 from uuid import uuid4
 import zipfile
 
-from scripts.h2_metrics import capture, get, selected_gauges
+from scripts.h2_metrics import capture, get, selected_gauges, speculative_by_scenario
 from scripts.notebook_venv import ensure_venv
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REFERENCE_CONSTRAINTS = ROOT / "configs/locks/h4.7.txt"
 FULL = "S3,S1,S2,S4"
 SCENARIOS = tuple(FULL.split(","))
 EXPERIMENT_ENV = {
@@ -33,6 +34,9 @@ EXPERIMENT_ENV = {
     "long_prefill_token_threshold": "LONG_PREFILL_TOKEN_THRESHOLD",
     "max_num_active_seqs": "MAX_NUM_ACTIVE_SEQS",
     "ngram_tokens": "NGRAM_TOKENS",
+    "ngram_lookup_min": "NGRAM_LOOKUP_MIN",
+    "ngram_lookup_max": "NGRAM_LOOKUP_MAX",
+    "router_adaptive": "ROUTER_ADAPTIVE",
 }
 PORTS = (8000, 8001, 8002)
 ROUTER = "http://127.0.0.1:8000"
@@ -69,9 +73,16 @@ def config_for(name):
         raise ValueError(f"Unsupported GPU memory target in {name}")
     if config.get("router_policy", "requests") not in ("requests", "tokens", "kv", "prefix", "hybrid"):
         raise ValueError(f"Unsupported router policy in {name}")
-    for field, limit in (("long_prefill_token_threshold", batch), ("max_num_active_seqs", seq), ("ngram_tokens", 4)):
+    for field, limit in (("long_prefill_token_threshold", batch), ("max_num_active_seqs", seq), ("ngram_tokens", 5)):
         if field in config and (type(config[field]) is not int or not 0 < config[field] <= limit):
             raise ValueError(f"Invalid {field} in {name}")
+    if "router_adaptive" in config and (type(config["router_adaptive"]) is not int or config["router_adaptive"] not in (0, 1)):
+        raise ValueError(f"Invalid router_adaptive flag in {name}")
+    low, high = config.get("ngram_lookup_min", 2), config.get("ngram_lookup_max", 4)
+    if type(low) is not int or type(high) is not int or not 1 <= low <= high:
+        raise ValueError(f"Invalid n-gram lookup bounds in {name}")
+    if "ngram_tokens" not in config and {"ngram_lookup_min", "ngram_lookup_max"} & config.keys():
+        raise ValueError(f"N-gram lookup overrides require ngram_tokens in {name}")
     return config
 
 
@@ -196,7 +207,8 @@ def profiled_launch(launch, config):
         if "ngram_tokens" in config:
             proposed = args.get("speculative_config") or {}
             expected = {"method": "ngram", "num_speculative_tokens": config["ngram_tokens"],
-                        "prompt_lookup_min": 2, "prompt_lookup_max": 4}
+                        "prompt_lookup_min": config.get("ngram_lookup_min", 2),
+                        "prompt_lookup_max": config.get("ngram_lookup_max", 4)}
             if any(proposed.get(key) != value for key, value in expected.items()):
                 raise RuntimeError(f"Replica {index} did not apply the requested n-gram configuration.")
         tokens = int(capacity[1].replace(",", ""))
@@ -291,11 +303,12 @@ def archive(output):
     return destination
 
 
-def experiment(name, output, scratch, scenario=None, full=False):
+def experiment(name, output, scratch, scenario=None, full=False, quality_only=False, reference_dependencies=False):
     config = config_for(name)
     if scenario is not None and scenario not in config["scenarios"]:
         raise ValueError(f"{name} does not cover {scenario}")
-    scenarios = [FULL] if full else [scenario] if scenario else config["scenarios"]
+    scenarios = [] if quality_only else [FULL] if full else [scenario] if scenario else config["scenarios"]
+    mode = "quality-only" if quality_only else "full" if full else "screening"
     output.mkdir(parents=True)
     scratch.mkdir(parents=True, exist_ok=True)
     launch = output / "launch"
@@ -304,6 +317,7 @@ def experiment(name, output, scratch, scenario=None, full=False):
     server = None
     started = None
     rows = []
+    quality_summary = None
     try:
         write_json(output / "organizer_sha256.json", verify_organizers())
         commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
@@ -319,17 +333,22 @@ def experiment(name, output, scratch, scenario=None, full=False):
             raise RuntimeError("Service ports and both GPUs must be idle before starting.")
         if disk_usage(scratch).free < 15 * 1024**3:
             raise RuntimeError("The scratch volume needs at least 15 GiB free for packages, caches and AWQ weights.")
-        write_json(output / "requested_config.json", {"experiment": name, **config, "selected_scenarios": scenarios})
+        requested = {"experiment": name, **config, "mode": mode, "selected_scenarios": scenarios}
+        if reference_dependencies:
+            requested["dependency_constraints_sha256"] = hashlib.sha256(REFERENCE_CONSTRAINTS.read_bytes()).hexdigest()
+        write_json(output / "requested_config.json", requested)
         keys = set(re.findall(r"(?m)^([A-Z_][A-Z_0-9]*)=", (ROOT / "configs/default.env").read_text()))
         env = {key: value for key, value in os.environ.items()
                if key not in keys | {"CONFIG_FILE", "PYTHON_BIN", "PYTHONPATH", "PYTHONHOME", "BASE_URL",
-                                     "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY"}
+                                     "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY", "PIP_CONSTRAINT"}
                and not key.startswith("ROUTER_")}
         env.update(HF_HOME=str(scratch / "hf-cache"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
                    PIP_CACHE_DIR=str(scratch / "pip-cache"), XDG_CACHE_HOME=str(scratch / "cache"),
                    VLLM_LOGGING_LEVEL="INFO",
                    VLLM_CACHE_ROOT=str(scratch / "vllm-cache"), CUDA_DEVICE_ORDER="PCI_BUS_ID")
         python = ensure_venv(scratch / "venv", output, env, run_logged)
+        if reference_dependencies:
+            env["PIP_CONSTRAINT"] = str(REFERENCE_CONSTRAINTS)
         env.update(PATH=str(python.parent) + os.pathsep + env["PATH"], PYTHON_BIN=str(python),
                    START_FOREGROUND="1", START_LOG_DIR=str(launch), ROUTER_EVENT_LOG=str(launch / "router_events.jsonl"),
                    GPU_DEVICES=",".join(row[1] for row in initial), WHEELS_DIR="",
@@ -340,36 +359,54 @@ def experiment(name, output, scratch, scenario=None, full=False):
         server = spawn(["bash", "scripts/start.sh"], launch / "startup.log", env)
         wait_for(lambda: get(ROUTER + "/health") is not None, server, 900, "Startup health deadline expired")
         ready = gpu_state()
-        policy = json.loads(get(ROUTER + "/stats")).get("policy")
+        router = json.loads(get(ROUTER + "/stats"))
+        policy = router.get("policy")
+        adaptive = router.get("adaptive", {}).get("enabled", False)
         if "router_policy" in config and policy != config["router_policy"]:
             raise RuntimeError("Router did not apply the requested experimental policy.")
+        if adaptive != bool(config.get("router_adaptive", 0)):
+            raise RuntimeError("Router did not apply the requested adaptive scheduling setting.")
         write_json(launch / "ready.json", {"seconds_to_health": time.monotonic() - started, "gpus": ready,
-                                          "router_policy": policy, "profiles": profiled_launch(launch, config)})
-        require_sampled_headroom = "gpu_mem_util" in config or name.startswith("H4.")
+                                          "router_policy": policy, "router_adaptive": adaptive,
+                                          "profiles": profiled_launch(launch, config)})
+        require_sampled_headroom = "gpu_mem_util" in config or name.startswith(("H4.", "H5."))
         minimum_mib = 768 if require_sampled_headroom else 512
         check_headroom(ready, minimum_mib)
         run_logged([python, "-m", "pip", "freeze"], output / "installed_packages.log", env, 30)
         run_logged([python, "-m", "pip", "check"], output / "dependency_check.log", env, 30)
         selected = run_path(str(ROOT / "organizers/score.py"))
-        for case in scenarios:
-            wait_for(drained, server, 45, "Queues did not drain before scenario.")
-            group = "full" if full else case
+        for case in [FULL] if quality_only else scenarios:
+            wait_for(drained, server, 45, "Queues did not drain before benchmarking.")
+            group = "quality" if quality_only else "full" if full else case
             metrics = output / "metrics" / group
             metrics.mkdir(parents=True)
             stop = Event()
+            speculative = config.get("ngram_tokens", 0)
+            command = ["bash", "scripts/run_all.sh", group]
+            if quality_only:
+                command.append("--quality-only")
             with ThreadPoolExecutor(max_workers=1) as worker:
-                collector = worker.submit(capture, metrics, BACKENDS, ROUTER, stop)
+                collector = worker.submit(capture, metrics, BACKENDS, ROUTER, stop, final_sample=bool(speculative))
                 try:
-                    run_logged(["bash", "scripts/run_all.sh", group], metrics / "benchmark_driver.log",
+                    run_logged(command, metrics / "benchmark_driver.log",
                                {**env, "BASE_URL": ROUTER, "RESULTS_DIR": str(output / "benchmark"),
-                                "SCENARIOS": case, "RUN_QUALITY": "1" if full else "0"},
-                               5000 if full else 2200, server)
-                    wait_for(drained, server, 45, "Queues did not drain after scenario.")
+                                "SCENARIOS": case, "RUN_QUALITY": "1" if full or quality_only else "0"},
+                               5000 if full or quality_only else 2200, server)
+                    wait_for(drained, server, 45, "Queues did not drain after benchmarking.")
                 finally:
                     stop.set()
                     collector.result()
             benchmark = output / "benchmark" / group
-            rows.extend({"experiment": name, **row} for row in rows_for_run(benchmark, selected))
+            observed = rows_for_run(benchmark, selected)
+            if speculative and observed:
+                timing = json.loads((benchmark / "scenario_timing.json").read_text())
+                spec = speculative_by_scenario(metrics / "replica_metrics.jsonl", timing, speculative)
+                for row in observed:
+                    row["speculative"] = spec[row["scenario"]]
+            rows.extend({"experiment": name, **row} for row in observed)
+            if full or quality_only:
+                quality = json.loads((benchmark / "quality.json").read_text())
+                quality_summary = {key: quality[key] for key in ("acc", "n", "split", "by_source")}
             if require_sampled_headroom:
                 check_headroom(ready, minimum_mib, benchmark / "gpu_util.csv")
         verify_organizers()
@@ -385,8 +422,8 @@ def experiment(name, output, scratch, scenario=None, full=False):
                 write_json(output / "cleanup.json", {"error": str(exc)})
                 if failure is None:
                     failure = exc
-        summary = {"experiment": name, "mode": "full" if full else "screening",
-                   "status": "failed" if failure is not None else "complete", "rows": rows}
+        summary = {"experiment": name, "mode": mode, "status": "failed" if failure is not None else "complete",
+                   "quality": quality_summary, "rows": rows}
         if failure is not None:
             summary["error"] = str(failure)
         write_json(output / "diagnostic_summary.json", summary)
@@ -399,10 +436,12 @@ def experiment(name, output, scratch, scenario=None, full=False):
                           f"TTFT p95 {row['ttft_p95']} s, E2E p50 {row['e2e_p50']} s, "
                           f"errors {row['errors']}, timeouts {row['timeouts']}, "
                           f"GPU utilization {[gpu['utilization_pct'] for gpu in row['gpu'].values()]}.")
+        if quality_summary is not None:
+            report.append(f"Public Quality {quality_summary['acc']:.2%} across {quality_summary['n']} items.")
         if full and rows:
-            report.append(f"Quality {rows[0]['quality_acc']:.2%}. {rows[0]['published_baseline_score']}")
+            report.append(str(rows[0]["published_baseline_score"]))
         if not full:
-            report.append("Single-scenario screening has no official score or quality result.")
+            report.append("Diagnostic only. A comparable score requires Quality and all four scenarios.")
         (output / "diagnostic_report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
         print("\n".join(report), flush=True)
         archive(output)
@@ -412,17 +451,19 @@ def experiment(name, output, scratch, scenario=None, full=False):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[234].*.json")))
+    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[2345].*.json")))
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--scenario", choices=SCENARIOS)
     selection.add_argument("--full", action="store_true")
+    selection.add_argument("--quality-only", action="store_true")
     parser.add_argument("--output-root", type=Path, default=Path("/kaggle/working/h2_diagnostics"))
     parser.add_argument("--scratch", type=Path, default=Path("/tmp/qwen-h2"))
+    parser.add_argument("--reference-dependencies", action="store_true", help="Use the archived H4.7 dependency constraints.")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     experiment(args.experiment, args.output_root / f"{args.experiment}-{tag}", args.scratch,
-               args.scenario, args.full)
+               args.scenario, args.full, args.quality_only, args.reference_dependencies)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from aiohttp import ClientSession, ClientTimeout, web
 from aiohttp.test_utils import TestServer
 from yarl import URL
 
-from server.router import Router, create_app, estimate_work, frame_count, metric_sample, session_key
+from server.router import Router, create_app, engine_counts, estimate_work, frame_count, metric_sample, session_key
 from tools.mock_backend import create_app as mock_backend
 
 
@@ -27,7 +27,7 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(server.close)
         return server
 
-    async def start_stack(self, apps=None, **settings):
+    async def start_stack(self, apps=None, *, client_timeout=5, **settings):
         if apps is None:
             apps = [mock_backend("0"), mock_backend("1")]
         backends = [await self.start_server(app) for app in apps]
@@ -38,12 +38,13 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             "PREFERRED_IDLE": "0",
             "MAX_INFLIGHT": "64",
             "ROUTER_POLICY": "requests",
+            "ROUTER_ADAPTIVE": "0",
             "ROUTER_CAPACITY_TOKENS": "",
             **settings,
         }
         with patch.dict(os.environ, config):
             router = await self.start_server(create_app())
-        self.client = ClientSession(base_url=router.make_url("/"), timeout=ClientTimeout(total=5))
+        self.client = ClientSession(base_url=router.make_url("/"), timeout=ClientTimeout(total=client_timeout))
         self.addAsyncCleanup(self.client.close)
         self.router_address = (router.host, router.port)
         return backends
@@ -52,8 +53,19 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         async with self.client.get("/stats") as response:
             return await response.json()
 
+    async def adaptive_state(self, predicate):
+        async def wait():
+            while True:
+                stats = await self.stats()
+                if predicate(stats):
+                    return stats
+                await asyncio.sleep(0.005)
+
+        return await asyncio.wait_for(wait(), 2)
+
     async def test_models_and_health(self):
         await self.start_stack()
+        self.assertFalse((await self.stats())["adaptive"]["enabled"])
         async with self.client.get("/health") as response:
             self.assertEqual(response.status, 200)
         async with self.client.get("/v1/models") as response:
@@ -284,9 +296,11 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["backends"][0]["estimated_work"], 0)
         self.assertEqual(stats["backends"][0]["observed_generating"], 0)
 
-    def held_backend(self, index, release):
+    def held_backend(self, index, release, arrivals=None):
         async def handler(request):
             payload = await request.json()
+            if arrivals is not None:
+                arrivals.append(payload.get("marker"))
             response = web.StreamResponse(headers={"X-Backend-ID": str(index)})
             await response.prepare(request)
             if payload.get("stream"):
@@ -391,10 +405,134 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stats["backends"][0]["errors"], 1)
         self.assertEqual(stats["backends"][1]["completed"], 2)
 
+    def adaptive_backend(self, release, arrivals=None):
+        backend = self.held_backend(0, release, arrivals)
+
+        async def metrics(request):
+            return web.Response(text=(
+                'vllm:kv_cache_usage_perc{engine="0"} 0.95\n'
+                'vllm:num_requests_running{engine="0"} 0\n'
+                'vllm:num_requests_waiting{engine="0"} 0\n'
+                'vllm:cache_config_info{kv_cache_size_tokens="250"} 1\n'
+            ))
+
+        backend.router.add_get("/metrics", metrics)
+        return backend
+
+    async def test_adaptive_queue_releases_in_order_when_tokens_free(self):
+        gate_wait = patch("server.router.ADAPTIVE_WAIT", 2)
+        gate_wait.start()
+        self.addCleanup(gate_wait.stop)
+        release = asyncio.Event()
+        arrivals = []
+        await self.start_stack([self.adaptive_backend(release, arrivals)], ROUTER_ADAPTIVE="1", MAX_NUM_SEQS="2")
+        await self.adaptive_state(lambda stats: stats["backends"][0]["telemetry_fresh"])
+        payload = {"messages": [{"role": "user", "content": "x" * 800}], "max_tokens": 8}
+        try:
+            async with self.client.post(CHAT, json={**payload, "stream": True}) as held:
+                first = asyncio.create_task(self.client.post(CHAT, json={**payload, "marker": "first"}))
+                await self.adaptive_state(lambda stats: stats["adaptive"]["queued"] == 1)
+                second = asyncio.create_task(self.client.post(CHAT, json={**payload, "marker": "second"}))
+                await self.adaptive_state(lambda stats: stats["adaptive"]["queued"] == 2)
+                release.set()
+                async with await first as response:
+                    self.assertEqual(response.status, 200)
+                async with await second as response:
+                    self.assertEqual(response.status, 200)
+                await held.read()
+        finally:
+            release.set()
+        stats = await self.adaptive_state(lambda stats: not stats["in_flight"])
+        self.assertEqual(stats["adaptive"]["waited"], 2)
+        self.assertEqual(stats["adaptive"]["spilled"], 0)
+        self.assertEqual(stats["backends"][0]["estimated_admitted_tokens"], 0)
+        self.assertEqual(arrivals, [None, "first", "second"])
+
+    async def test_adaptive_cancelled_waiter_creates_no_engine_attempt(self):
+        gate_wait = patch("server.router.ADAPTIVE_WAIT", 2)
+        gate_wait.start()
+        self.addCleanup(gate_wait.stop)
+        release = asyncio.Event()
+        await self.start_stack([self.adaptive_backend(release)], ROUTER_ADAPTIVE="1", MAX_NUM_SEQS="2")
+        await self.adaptive_state(lambda stats: stats["backends"][0]["telemetry_fresh"])
+        payload = {"messages": [{"role": "user", "content": "x" * 800}], "max_tokens": 8}
+        try:
+            async with self.client.post(CHAT, json={**payload, "stream": True}) as held:
+                queued = asyncio.create_task(self.client.post(CHAT, json=payload))
+                await self.adaptive_state(lambda stats: stats["adaptive"]["queued"] == 1)
+                queued.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await queued
+                stats = await self.adaptive_state(lambda stats: not stats["adaptive"]["queued"])
+                self.assertEqual(stats["adaptive"]["cancelled"], 1)
+                self.assertEqual(stats["backends"][0]["requests"], 1)
+                release.set()
+                await held.read()
+        finally:
+            release.set()
+        self.assertEqual((await self.stats())["backends"][0]["estimated_admitted_tokens"], 0)
+
+    async def test_adaptive_spills_after_bounded_wait_and_keeps_hard_limit(self):
+        release = asyncio.Event()
+        await self.start_stack([self.adaptive_backend(release)], ROUTER_ADAPTIVE="1", MAX_NUM_SEQS="2")
+        await self.adaptive_state(lambda stats: stats["backends"][0]["telemetry_fresh"])
+        payload = {"messages": [{"role": "user", "content": "x" * 800}], "max_tokens": 8, "stream": True}
+        try:
+            async with self.client.post(CHAT, json=payload) as first:
+                async with self.client.post(CHAT, json=payload) as second:
+                    self.assertEqual(second.status, 200)
+                    async with self.client.post(CHAT, json=payload) as blocked:
+                        self.assertEqual(blocked.status, 429)
+                        self.assertEqual(blocked.headers["Retry-After"], "1")
+                    stats = await self.stats()
+                    self.assertEqual(stats["adaptive"]["spilled"], 1)
+                    self.assertEqual(stats["adaptive"]["rejected"], 1)
+                    self.assertEqual(stats["backends"][0]["in_flight"], 2)
+                    release.set()
+                    await second.read()
+                await first.read()
+        finally:
+            release.set()
+
+    async def test_adaptive_accepts_32_concurrent_non_stream_requests_without_429(self):
+        unblock = asyncio.Event()
+        entered = asyncio.Event()
+        active = 0
+
+        async def held(request):
+            nonlocal active
+            body = await request.json()
+            self.assertFalse(body["stream"])
+            active += 1
+            if active == 32:
+                entered.set()
+            await unblock.wait()
+            return web.json_response({"ok": True})
+
+        apps = []
+        for _ in range(2):
+            app = web.Application()
+            app.router.add_post(CHAT, held)
+            apps.append(app)
+        await self.start_stack(apps, client_timeout=15, ROUTER_ADAPTIVE="1", MAX_NUM_SEQS="32")
+        payload = {"messages": MESSAGES, "stream": False}
+        tasks = [asyncio.create_task(self.client.post(CHAT, json=payload)) for _ in range(32)]
+        try:
+            await asyncio.wait_for(entered.wait(), 10)
+            stats = await self.stats()
+            self.assertEqual(stats["in_flight"], 32)
+            self.assertFalse(stats["adaptive"]["rejected"])
+        finally:
+            unblock.set()
+            for response in await asyncio.gather(*tasks):
+                async with response:
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue((await response.json())["ok"])
+
 
 class RoutingPolicyTests(unittest.TestCase):
     def create_router(self, policy, **extra):
-        with patch.dict(os.environ, {"ROUTER_POLICY": policy, "PREFERRED_IDLE": "0",
+        with patch.dict(os.environ, {"ROUTER_POLICY": policy, "ROUTER_ADAPTIVE": "0", "PREFERRED_IDLE": "0",
                                     "ROUTER_CAPACITY_TOKENS": "", **extra}):
             return Router()
 
@@ -459,3 +597,20 @@ class RoutingPolicyTests(unittest.TestCase):
             count, tail = frame_count(tail, chunk)
             frames.append(count)
         self.assertEqual(frames, [0, 1, 0, 3])
+
+    def test_adaptive_alternates_under_fresh_pressure_and_uses_stale_fallback(self):
+        router = self.create_router("requests", ROUTER_ADAPTIVE="1", MAX_NUM_SEQS="8",
+                                    ROUTER_CAPACITY_TOKENS="40000,40000")
+        first, second = router.backends
+        first.in_flight = 4
+        work = estimate_work(b'{"prompt":"hello","max_tokens":1}', 8192, False)
+        state = router.routing[first.url]
+        state.kv_usage = 0.99
+        state.kv_at = time.monotonic()
+        state.running, state.waiting = 4, 8
+        self.assertIs(router.admission_candidate(first, router.backends, work, soft=True), second)
+        self.assertEqual(state.limits(router.hard_slots, time.monotonic()), (4, 28000, True))
+        state.kv_at -= 10
+        self.assertEqual(state.limits(router.hard_slots, time.monotonic()), (6, 32000, False))
+        self.assertIs(router.admission_candidate(first, router.backends, work, soft=True), first)
+        self.assertEqual(engine_counts(b"vllm:num_requests_waiting 2\nvllm:num_requests_running NaN\n"), (None, 2))

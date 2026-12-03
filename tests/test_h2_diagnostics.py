@@ -12,7 +12,7 @@ import unittest
 import zipfile
 
 from scripts.h2_experiment import ROOT, archive, check_headroom, config_for, profiled_launch, run_logged
-from scripts.h2_metrics import capture
+from scripts.h2_metrics import SPEC_COUNTS, SPEC_POSITION, capture, speculative_by_scenario
 from server.router import first_token
 
 
@@ -76,6 +76,36 @@ class H2DiagnosticsTests(unittest.TestCase):
             (output / "replica_1.log").write_text(f"non-default args: {args!r}\nGPU KV cache size: 44,032 tokens\n")
             with self.assertRaisesRegex(RuntimeError, "Replica 1.*n-gram"):
                 profiled_launch(output, config)
+
+    def test_h5_profiles_isolate_changes(self):
+        control = config_for("H4.7")
+        changes = [dict(ngram_tokens=width) for width in (3, 4, 5)]
+        changes.extend((dict(ngram_lookup_min=3), dict(router_policy="tokens"),
+                        dict(max_num_batched_tokens=4096), dict(router_adaptive=1)))
+        for i, expected in enumerate(changes, 1):
+            self.assertEqual(config_for(f"H5.{i}"), {**control, **expected})
+        self.assertEqual(config_for("H5.8"), {**config_for("H4.0"), "router_adaptive": 1})
+
+    def test_speculation_counters_exclude_prior_work_and_check_window_bounds(self):
+        samples = []
+        for replica in range(2):
+            for at, counts in ((9, (10, 30, 5, 3, 1, 1)), (20.5, (20, 60, 15, 8, 5, 2)),
+                               (29, (30, 90, 20, 10, 7, 3))):
+                metrics = [{"name": name, "labels": "", "value": value}
+                           for name, value in zip(SPEC_COUNTS, counts[:3])]
+                metrics.extend({"name": SPEC_POSITION, "labels": f'{{position="{index}"}}', "value": value}
+                               for index, value in enumerate(counts[3:]))
+                samples.append(json.dumps({"timestamp_unix": at, "replica": replica, "metrics": metrics}))
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "replica_metrics.jsonl"
+            path.write_text("\n".join(samples))
+            report = speculative_by_scenario(path, {"S3": {"start_ts": 10, "end_ts": 20},
+                                                    "S1": {"start_ts": 25, "end_ts": 30}}, 3)
+        self.assertEqual([entry["status"] for entry in report["S3"]], ["bracketed", "bracketed"])
+        self.assertEqual(report["S3"][0]["drafted_tokens"], 30)
+        self.assertEqual(report["S3"][0]["acceptance_rate"], 1 / 3)
+        self.assertEqual(report["S3"][0]["accepted_per_draft_by_position"], [.5, .4, .1])
+        self.assertEqual(report["S1"][0]["status"], "partial tail")
 
     def test_sse_first_content_handles_split_chunks(self):
         buffer = bytearray()
@@ -201,3 +231,14 @@ class H2DiagnosticsTests(unittest.TestCase):
                                      capture_output=True, text=True, timeout=5)
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn("requires quality validation", blocked.stderr)
+
+            quality = root / "quality.py"
+            quality.write_text("import pathlib, sys\npathlib.Path(sys.argv[-1]).write_text('{}')\n")
+            subprocess.run(["bash", "scripts/run_all.sh", "quality", "--quality-only"],
+                           env={**env, "QUALITY_SCRIPT": str(quality), "LOADGEN_SCRIPT": str(sentinel),
+                                "RUN_QUALITY": "1"}, cwd=root, check=True, capture_output=True, timeout=15)
+            result = root / "results/quality"
+            self.assertTrue((result / "quality.json").is_file())
+            self.assertTrue((result / "gpu_util.csv").is_file())
+            self.assertFalse((result / "run.json").exists())
+            self.assertFalse((result / "score.log").exists())

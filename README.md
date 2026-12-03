@@ -65,6 +65,8 @@ To try the HTTP endpoints manually, start two instances of `tools/mock_backend.p
 
 ## Benchmark runs
 
+Use [the H5 Kaggle notebook](notebooks/fifth_gpu_optimization.ipynb) for matched H4.7 comparisons, n-gram tuning, adaptive scheduling, and Quality-only or full evaluation. [H4 results](docs/experiments/H4_diagnostic_report.md) · [H5 plan](docs/experiments/H5_optimization_plan.md)
+
 For H4, use [the advanced screening notebook](notebooks/fourth_gpu_optimization.ipynb). It supports same-scenario controls and full Quality plus all four scenarios for a finalist. See the [verified H3 diagnostics and scorer analysis](docs/experiments/H3_diagnostic_report.md) and [H4 execution plan](docs/experiments/H4_optimization_plan.md).
 
 For H3, use [the optimization notebook](notebooks/third_gpu_optimization.ipynb). It starts with a full H2.1 validation and supports individual memory and concurrency screens. See [the seven-run H2 analysis](docs/experiments/H2_complete_analysis.md) and [H3 plan](docs/experiments/H3_optimization_plan.md).

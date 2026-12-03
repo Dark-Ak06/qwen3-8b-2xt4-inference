@@ -18,6 +18,13 @@ METRICS = {
     "spec_decode_num_accepted_tokens_per_pos",
 }
 LINE = re.compile(r"^vllm:([a-z_0-9]+)(\{.*?\})?\s+(\S+)")
+SPEC_COUNTS = {
+    "vllm:spec_decode_num_drafts_total": "drafts",
+    "vllm:spec_decode_num_draft_tokens_total": "drafted_tokens",
+    "vllm:spec_decode_num_accepted_tokens_total": "accepted_tokens",
+}
+SPEC_POSITION = "vllm:spec_decode_num_accepted_tokens_per_pos_total"
+POSITION = re.compile(r'\bposition="(\d+)"')
 
 
 def selected_gauges(raw):
@@ -35,11 +42,12 @@ def get(url):
         return response.read().decode()
 
 
-def capture(output, backends, router, stop, interval=5):
+def capture(output, backends, router, stop, interval=5, final_sample=False):
     with (output / "prometheus_raw.jsonl").open("x", encoding="utf-8") as raw_file, \
          (output / "replica_metrics.jsonl").open("x", encoding="utf-8") as structured, \
          (output / "router_metrics.jsonl").open("x", encoding="utf-8") as routing:
-        while not stop.is_set():
+        while final_sample or not stop.is_set():
+            final = stop.is_set()
             begin = time()
             for index, endpoint in enumerate(backends):
                 sample = {"timestamp_unix": time(), "replica": index}
@@ -58,4 +66,63 @@ def capture(output, backends, router, stop, interval=5):
             routing.write(json.dumps(sample) + "\n")
             for stream in (raw_file, structured, routing):
                 stream.flush()
+            if final:
+                break
             stop.wait(max(0, interval - (time() - begin)))
+
+
+def spec_snapshot(sample, width):
+    counts = {}
+    positions = [0] * width
+    for item in sample["metrics"]:
+        metric = item["name"]
+        if metric in SPEC_COUNTS:
+            key = SPEC_COUNTS[metric]
+            counts[key] = counts.get(key, 0) + int(item["value"])
+        elif metric == SPEC_POSITION:
+            match = POSITION.search(item["labels"])
+            if match and (index := int(match[1])) < width:
+                positions[index] += int(item["value"])
+    if len(counts) != len(SPEC_COUNTS):
+        return None
+    return counts, positions
+
+
+def speculative_by_scenario(path, timing, width):
+    samples = {0: [], 1: []}
+    with path.open(encoding="utf-8") as stream:
+        for line in stream:
+            sample = json.loads(line)
+            if "metrics" in sample:
+                snapshot = spec_snapshot(sample, width)
+                if snapshot is not None:
+                    samples[sample["replica"]].append((sample["timestamp_unix"], *snapshot))
+    windows = sorted(timing.items(), key=lambda item: item[1]["start_ts"])
+    report = {}
+    for i, (scenario, window) in enumerate(windows):
+        start, end = window["start_ts"], window["end_ts"]
+        next_start = windows[i + 1][1]["start_ts"] if i + 1 < len(windows) else math.inf
+        report[scenario] = []
+        for replica, snapshots in samples.items():
+            before = next((item for item in reversed(snapshots) if item[0] <= start), None)
+            after = next((item for item in snapshots if end <= item[0] < next_start), None)
+            if after is None:
+                after = next((item for item in reversed(snapshots) if start < item[0] < min(end, next_start)), None)
+            if before is None or after is None:
+                report[scenario].append({"replica": replica, "status": "missing bounds"})
+                continue
+            delta = {key: value - before[1][key] for key, value in after[1].items()}
+            by_position = [right - left for left, right in zip(before[2], after[2])]
+            if min(*delta.values(), *by_position) < 0:
+                report[scenario].append({"replica": replica, "status": "counter reset"})
+                continue
+            drafts, offered, accepted = (delta[key] for key in ("drafts", "drafted_tokens", "accepted_tokens"))
+            report[scenario].append({
+                "replica": replica, "status": "bracketed" if after[0] >= end else "partial tail",
+                "sample_start_ts": before[0], "sample_end_ts": after[0], **delta,
+                "acceptance_rate": accepted / offered if offered else None,
+                "accepted_per_draft_including_target": 1 + accepted / drafts if drafts else None,
+                "accepted_by_position": by_position,
+                "accepted_per_draft_by_position": [count / drafts for count in by_position] if drafts else None,
+            })
+    return report

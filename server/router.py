@@ -1,6 +1,6 @@
 import argparse
 import asyncio
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import asdict, dataclass
 from hashlib import blake2b
 import json
@@ -31,6 +31,10 @@ KV_INTERVAL = 1.0
 KV_MAX_AGE = 3.0
 KV_USAGE = re.compile(rb'^vllm:kv_cache_usage_perc(?:\{[^\n]*\})?[ \t]+(\S+)', re.MULTILINE)
 KV_CAPACITY = re.compile(rb'^vllm:cache_config_info\{[^\n]*?\bkv_cache_size_tokens="(\d+)"', re.MULTILINE)
+ENGINE_RUNNING = re.compile(rb'^vllm:num_requests_running(?:\{[^\n]*\})?[ \t]+(\S+)', re.MULTILINE)
+ENGINE_WAITING = re.compile(rb'^vllm:num_requests_waiting(?:\{[^\n]*\})?[ \t]+(\S+)', re.MULTILINE)
+ADAPTIVE_QUEUE_SIZE = 4
+ADAPTIVE_WAIT = 0.150
 PREFIX_TTL = 120
 PREFIX_CACHE_ENTRIES = 2048
 DATA_FRAME = b"\ndata:"
@@ -81,6 +85,8 @@ class ReplicaLoad:
         self.kv_at = 0.0
         self.kv_reserved = 0
         self.kv_reservations = {}
+        self.running = self.waiting = None
+        self.admitted_tokens = 0
         self.retry_after = 0.0
         self.prefixes = OrderedDict()
 
@@ -107,6 +113,18 @@ class ReplicaLoad:
             lease: reservation for lease, reservation in self.kv_reservations.items() if reservation[0] >= started
         }
         self.kv_reserved = sum(tokens for _, tokens in self.kv_reservations.values())
+
+    def limits(self, hard_slots, now):
+        fresh = (self.kv_usage is not None and now - self.kv_at <= KV_MAX_AGE
+                 and self.running is not None and self.waiting is not None)
+        if not fresh:
+            return math.ceil(hard_slots * 0.75), int(self.capacity * 0.80) if self.capacity else None, False
+        kv_pressure = max(0, self.kv_usage - 0.78)
+        wait_pressure = min(1, self.waiting / hard_slots)
+        slot_fraction = max(0.50, 1 - 2 * kv_pressure - 0.5 * wait_pressure)
+        token_fraction = 0.95 - min(0.15, kv_pressure) - min(0.10, wait_pressure)
+        return (math.ceil(hard_slots * slot_fraction),
+                round(self.capacity * token_fraction) if self.capacity else None, True)
 
     def credit(self, work, now):
         for key, tokens in work.prefixes:
@@ -171,12 +189,20 @@ def prefix_hints(payload):
     return tuple(reversed(hints))
 
 
-def estimate_work(body, context_len, use_prefix):
+def parse_payload(body):
     try:
         payload = json.loads(body)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(payload, dict):
+    return payload if isinstance(payload, dict) else None
+
+
+def estimate_work(body, context_len, use_prefix):
+    return estimate_payload(parse_payload(body), len(body), context_len, use_prefix)
+
+
+def estimate_payload(payload, body_size, context_len, use_prefix):
+    if payload is None:
         return None
     messages = payload.get("messages")
     prompt = payload.get("prompt")
@@ -191,7 +217,7 @@ def estimate_work(body, context_len, use_prefix):
                                    if isinstance(part, dict))
         for field in ("tools", "documents", "chat_template"):
             if payload.get(field):
-                prompt_size = max(prompt_size, len(body) // 4)
+                prompt_size = max(prompt_size, body_size // 4)
                 break
     elif isinstance(prompt, list) and prompt and type(prompt[0]) is not int:
         prompts = min(len(prompt), 256)
@@ -229,6 +255,18 @@ def metric_sample(data):
     return usage, int(capacity[1]) if capacity else None
 
 
+def engine_counts(data):
+    values = []
+    for pattern in (ENGINE_RUNNING, ENGINE_WAITING):
+        match = pattern.search(data)
+        try:
+            value = float(match[1]) if match else None
+        except ValueError:
+            value = None
+        values.append(int(value) if value is not None and math.isfinite(value) and value >= 0 else None)
+    return tuple(values)
+
+
 def frame_count(tail, data):
     boundary = len(DATA_FRAME) - 1
     count = (tail + data[:boundary]).count(DATA_FRAME) + data.count(DATA_FRAME)
@@ -236,11 +274,11 @@ def frame_count(tail, data):
 
 
 def session_key(body: bytes) -> int | None:
-    try:
-        payload = json.loads(body)
-    except (ValueError, RecursionError):
-        return None
-    messages = payload.get("messages") if isinstance(payload, dict) else None
+    return payload_session_key(parse_payload(body))
+
+
+def payload_session_key(payload) -> int | None:
+    messages = payload.get("messages") if payload is not None else None
     if not isinstance(messages, list):
         return None
 
@@ -292,10 +330,22 @@ class Router:
         self.policy = os.getenv("ROUTER_POLICY", "requests")
         if self.policy not in POLICIES:
             raise ValueError(f"ROUTER_POLICY must be one of {', '.join(sorted(POLICIES))}.")
+        adaptive = os.getenv("ROUTER_ADAPTIVE", "0")
+        if adaptive not in ("0", "1"):
+            raise ValueError("ROUTER_ADAPTIVE must be 0 or 1.")
+        self.adaptive = adaptive == "1"
+        if self.adaptive:
+            self.hard_slots = int(os.getenv("MAX_NUM_SEQS", "16"))
+            if self.hard_slots <= 0:
+                raise ValueError("MAX_NUM_SEQS must be positive for adaptive scheduling.")
+            self.admission_changed = asyncio.Event()
+            self.admission_waiters = deque()
+            self.admission_waited = self.admission_spilled = self.admission_rejected = 0
+            self.admission_rerouted = self.admission_max_queued = self.admission_cancelled = 0
         self.decisions = self.decision_ns = self.decision_max_ns = 0
         self.decision_bounds_us = (10, 25, 50, 100, 250, 500, 1000)
         self.decision_bins = [0] * (len(self.decision_bounds_us) + 1)
-        if self.policy != "requests":
+        if self.policy != "requests" or self.adaptive:
             capacities = os.getenv("ROUTER_CAPACITY_TOKENS")
             fallback = [None] * len(self.backends)
             if capacities:
@@ -325,7 +375,7 @@ class Router:
             skip_auto_headers={"Accept-Encoding", "Content-Type"},
         ) as session:
             self.session = session
-            poller = asyncio.create_task(self.poll_kv()) if self.policy == "kv" else None
+            poller = asyncio.create_task(self.poll_kv()) if self.policy == "kv" or self.adaptive else None
             try:
                 yield
             finally:
@@ -340,13 +390,19 @@ class Router:
             async with self.session.get(backend.url + "/metrics", timeout=HEALTH_TIMEOUT,
                                         allow_redirects=False) as response:
                 if response.status == 200:
-                    usage, capacity = metric_sample(await response.read())
+                    data = await response.read()
+                    usage, capacity = metric_sample(data)
                     if usage is not None:
                         state.observe_kv(usage, capacity, started)
+                        if self.adaptive:
+                            state.running, state.waiting = engine_counts(data)
+                            self.wake_admission()
                         return
         except (ClientError, asyncio.TimeoutError, ValueError):
             pass
         state.kv_usage = None
+        if self.adaptive:
+            self.wake_admission()
 
     async def poll_kv(self):
         while True:
@@ -398,6 +454,79 @@ class Router:
             return winner, "recent_prefix" if hit else "prefix_least_loaded"
         return winner, "token_prefix_hybrid" if self.policy == "hybrid" else "least_token_work"
 
+    def wake_admission(self):
+        if self.admission_waiters:
+            self.admission_changed.set()
+            self.admission_changed = asyncio.Event()
+
+    def admission_candidate(self, preferred, candidates, work, *, soft):
+        now = time.monotonic()
+        available = [item for item in candidates if item.in_flight < self.hard_slots]
+        ready = [item for item in available if self.routing[item.url].retry_after <= now]
+        ranked = []
+        for backend in ready or available:
+            state = self.routing[backend.url]
+            slots, tokens, fresh = state.limits(self.hard_slots, now)
+            engine_work = state.running + state.waiting if fresh else 0
+            outstanding = max(backend.in_flight, engine_work)
+            projected = state.admitted_tokens + work.prompt + work.output
+            fits = outstanding < slots and (tokens is None or projected <= tokens)
+            # An idle replica must be able to start one valid request, even if it exceeds a soft estimate.
+            if soft and outstanding and not fits:
+                continue
+            if soft and backend is preferred:
+                return backend
+            pressure = max(outstanding / slots, projected / (tokens or math.inf))
+            if fresh:
+                pressure = max(pressure, state.kv_usage)
+            workload = state.workload(backend.in_flight) / (state.capacity or 1)
+            ranked.append(((pressure, workload, backend is not preferred), backend))
+        return min(ranked, key=lambda item: item[0])[1] if ranked else None
+
+    async def admit(self, preferred, work):
+        queue = self.admission_waiters
+        if not queue:
+            candidate = self.admission_candidate(preferred, self.backends, work, soft=True)
+            if candidate is not None:
+                self.admission_rerouted += candidate is not preferred
+                return candidate, "adaptive_alternate" if candidate is not preferred else None, 0
+
+        queued_seconds = 0
+        if len(queue) < ADAPTIVE_QUEUE_SIZE:
+            ticket = object()
+            queue.append(ticket)
+            self.admission_waited += 1
+            self.admission_max_queued = max(self.admission_max_queued, len(queue))
+            begin = time.monotonic()
+            try:
+                while (remaining := ADAPTIVE_WAIT - (time.monotonic() - begin)) > 0:
+                    if queue[0] is ticket:
+                        candidate = self.admission_candidate(preferred, self.backends, work, soft=True)
+                        if candidate is not None:
+                            self.admission_rerouted += candidate is not preferred
+                            return candidate, "adaptive_wait", time.monotonic() - begin
+                    try:
+                        await asyncio.wait_for(self.admission_changed.wait(), remaining)
+                    except asyncio.TimeoutError:
+                        break
+                queued_seconds = time.monotonic() - begin
+            except asyncio.CancelledError:
+                self.admission_cancelled += 1
+                raise
+            finally:
+                queue.remove(ticket)
+                self.wake_admission()
+
+        # The soft gate can delay work briefly. Under sustained pressure, use an
+        # available hard slot instead of forcing a client to retry solely on estimates.
+        candidate = self.admission_candidate(preferred, self.backends, work, soft=False)
+        if candidate is not None:
+            self.admission_spilled += 1
+            self.admission_rerouted += candidate is not preferred
+            return candidate, "adaptive_spill", queued_seconds
+        self.admission_rejected += 1
+        return None, "adaptive_hard_limit", queued_seconds
+
     def reject(self) -> web.Response:
         self.rejected += 1
         return error_response(429, "Too many in-flight requests", headers={"Retry-After": "1"})
@@ -411,16 +540,20 @@ class Router:
         self.in_flight += 1
         try:
             body = await request.read() if request.method == "POST" else None
-            timed = event is not None or self.policy != "requests"
+            adaptive_post = self.adaptive and request.method == "POST"
+            timed = event is not None or self.policy != "requests" or adaptive_post
             started = time.perf_counter_ns() if timed else 0
             identity = request.headers.get("Content-Encoding", "identity").lower() == "identity"
             key = None
             work = None
-            if body and identity and self.policy != "requests":
-                work = estimate_work(body, self.context_len, self.policy in ("prefix", "hybrid"))
+            if body and identity and (self.policy != "requests" or adaptive_post):
+                payload = parse_payload(body)
+                work = estimate_payload(payload, len(body), self.context_len, self.policy in ("prefix", "hybrid"))
+                if self.policy == "requests" and request.path == "/v1/chat/completions":
+                    key = payload_session_key(payload)
             elif body and identity and request.path == "/v1/chat/completions":
                 key = session_key(body)
-            if work is not None:
+            if work is not None and self.policy != "requests":
                 first, reason = self.select_experimental(work, self.backends)
             else:
                 first, reason = self.select_backend(key)
@@ -435,23 +568,40 @@ class Router:
                 else:
                     index = len(self.decision_bounds_us)
                 self.decision_bins[index] += 1
+            queue_seconds = 0
+            if adaptive_post:
+                if work is None:
+                    work = RequestWork(self.context_len, 0)
+                first, adjusted, queue_seconds = await self.admit(first, work)
+                reason = adjusted or reason
             headers = forwarded_headers(request.headers, omit=("host", "content-length"))
             if event is not None:
                 headers = [(name, value) for name, value in headers if name.lower() != "x-request-id"]
                 headers.append(("X-Request-Id", event["id"]))
-                event.update(upload_and_selection_s=time.time() - event["start_ts"], router_queue_s=0,
+                event.update(upload_and_selection_s=max(0, time.time() - event["start_ts"] - queue_seconds),
+                             router_queue_s=queue_seconds,
                              policy=self.policy, decision_us=elapsed / 1000)
                 if work is not None:
                     event.update(estimated_prompt_tokens=work.prompt, estimated_output_budget=work.output)
+            if first is None:
+                if event is not None:
+                    self.log_event({**event, "status": 429, "reason": reason})
+                return self.reject()
             response = await self.forward(first, request, body, headers, event, reason, work)
             if response is not None:
                 return response
             # A connector failure happens before the request is sent.
             remaining = [item for item in self.backends if item is not first]
-            if work is None:
+            if self.policy == "requests" or work is None:
                 remaining.sort(key=LOAD)
             while remaining:
-                backend = self.select_experimental(work, remaining)[0] if work is not None else remaining[0]
+                backend = (self.select_experimental(work, remaining)[0]
+                           if work is not None and self.policy != "requests" else remaining[0])
+                if adaptive_post:
+                    backend = (self.admission_candidate(backend, remaining, work, soft=True)
+                               or self.admission_candidate(backend, remaining, work, soft=False))
+                    if backend is None:
+                        break
                 remaining.remove(backend)
                 response = await self.forward(backend, request, body, headers, event, "connector_retry", work)
                 if response is not None:
@@ -469,6 +619,8 @@ class Router:
             prompt, output = work.prompt, work.output
             state.prompt += prompt
             state.output += output
+            if self.adaptive:
+                state.admitted_tokens += prompt + output
             if self.policy == "kv":
                 lease = state.reserve_kv(prompt + output)
         tail = None
@@ -561,6 +713,10 @@ class Router:
                 state.generating -= generating
                 if lease is not None:
                     state.release_kv(lease)
+                if self.adaptive:
+                    state.admitted_tokens -= work.prompt + work.output
+            if self.adaptive:
+                self.wake_admission()
             if attempt is not None:
                 self.log_event({**attempt, "end_ts": time.time()})
 
@@ -582,9 +738,18 @@ class Router:
             "in_flight": self.in_flight,
             "rejected": self.rejected,
             "policy": self.policy,
+            "adaptive": {"enabled": self.adaptive},
             "backends": [asdict(backend) for backend in self.backends],
         }
-        if self.policy != "requests":
+        if self.adaptive:
+            result["adaptive"].update(
+                queued=len(self.admission_waiters), peak_queued=self.admission_max_queued,
+                queue_limit=ADAPTIVE_QUEUE_SIZE, wait_limit_ms=int(ADAPTIVE_WAIT * 1000),
+                waited=self.admission_waited, spilled=self.admission_spilled,
+                rerouted=self.admission_rerouted, rejected=self.admission_rejected,
+                cancelled=self.admission_cancelled,
+            )
+        if self.policy != "requests" or self.adaptive:
             now = time.monotonic()
             for backend in result["backends"]:
                 state = self.routing[backend["url"]]
@@ -594,6 +759,12 @@ class Router:
                     kv_usage=state.kv_usage if now - state.kv_at <= KV_MAX_AGE else None,
                     kv_capacity_tokens=state.capacity,
                 )
+                if self.adaptive:
+                    slots, tokens, fresh = state.limits(self.hard_slots, now)
+                    backend.update(hard_slots=self.hard_slots, soft_slots=slots, soft_token_budget=tokens,
+                                   telemetry_fresh=fresh, engine_running=state.running if fresh else None,
+                                   engine_waiting=state.waiting if fresh else None,
+                                   estimated_admitted_tokens=state.admitted_tokens)
         if self.decisions:
             result["routing"] = {
                 "decisions": self.decisions, "mean_decision_us": self.decision_ns / self.decisions / 1000,

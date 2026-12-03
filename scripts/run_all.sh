@@ -6,8 +6,12 @@ fail() {
     exit 1
 }
 
-[[ $# -eq 1 ]] || fail 'Usage: bash scripts/run_all.sh <experiment_name>'
+[[ $# -eq 1 || ( $# -eq 2 && $2 == --quality-only ) ]] || fail 'Usage: bash scripts/run_all.sh <experiment_name> [--quality-only]'
 experiment=$1
+quality_only=0
+if [[ $# -eq 2 ]]; then
+    quality_only=1
+fi
 case "$experiment" in
     ''|.|..|*/*|*\\*|*$'\n'*|*$'\r'*) fail 'Experiment name must be a single directory name.' ;;
 esac
@@ -36,6 +40,7 @@ case "$SCENARIOS" in
 esac
 run_quality=${RUN_QUALITY:-1}
 [[ $run_quality == 0 || $run_quality == 1 ]] || fail 'RUN_QUALITY must be 0 or 1.'
+[[ $quality_only == 0 || $run_quality == 1 ]] || fail 'Quality-only mode requires quality validation.'
 [[ $SCENARIOS != S3,S1,S2,S4 || $run_quality == 1 ]] || fail 'A full run requires quality validation.'
 
 missing=0
@@ -133,6 +138,11 @@ run_json="$output_dir/run.json"
 scenario_timing="$output_dir/scenario_timing.json"
 if [[ $run_quality == 1 ]]; then
     run_stage quality quality.json 45m "$QUALITY_SCRIPT" --url "$BASE_URL" --out "$quality_json"
+fi
+if ((quality_only)); then
+    stop_monitor || fail "GPU sampling failed. See $output_dir/gpu_monitor.log."
+    printf 'Quality-only diagnostic saved to %s\n' "$output_dir"
+    exit 0
 fi
 run_stage loadgen run.json 35m scripts/gpu_monitor.py record-windows "$scenario_timing" -- \
     "$PYTHON_BIN" -u "$LOADGEN_SCRIPT" --url "$BASE_URL" --scenarios "$SCENARIOS" --out "$run_json"
