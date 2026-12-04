@@ -27,6 +27,8 @@ HEALTH_TIMEOUT = ClientTimeout(total=1)
 MAX_BODY_BYTES = 4 * 1024 * 1024
 LOAD = attrgetter("in_flight")
 POLICIES = {"requests", "tokens", "kv", "prefix", "hybrid"}
+ESTIMATORS = {"legacy", "v2"}
+CHAT_PATH = "/v1/chat/completions"
 KV_INTERVAL = 1.0
 KV_MAX_AGE = 3.0
 KV_USAGE = re.compile(rb'^vllm:kv_cache_usage_perc(?:\{[^\n]*\})?[ \t]+(\S+)', re.MULTILINE)
@@ -147,7 +149,21 @@ def text_tokens(value):
     return (len(value) + divisor - 1) // divisor
 
 
-def prefix_hints(payload):
+def text_tokens_v2(value):
+    if not isinstance(value, str) or not value:
+        return 0
+    size = len(value)
+    if value.isascii():
+        return (size + 3) // 4
+    # Sample non-ASCII density in bounded time. A curly quote or accented name
+    # should not double the cost assigned to an entire otherwise ASCII prompt.
+    center = size // 2
+    sample = value if size <= 4096 else value[:1024] + value[center - 1024:center + 1024] + value[-1024:]
+    extra_bytes = len(sample.encode("utf-8", errors="surrogatepass")) - len(sample)
+    return (size + 2 * extra_bytes * size // len(sample) + 3) // 4
+
+
+def prefix_hints(payload, count_text=text_tokens):
     fields = ("model", "chat_template_kwargs", "chat_template_content_format",
               "add_generation_prompt", "continue_final_message", "cache_salt",
               "add_special_tokens", "lora_request")
@@ -174,7 +190,7 @@ def prefix_hints(payload):
                 break
             sample = content[:4096]
             digest.update(json.dumps((role, message.get("name"), sample)).encode())
-            tokens += text_tokens(sample)
+            tokens += count_text(sample)
             if tokens >= 64:
                 hints.append((digest.digest(), tokens))
             if len(content) > len(sample) or role == "user":
@@ -182,7 +198,7 @@ def prefix_hints(payload):
     elif isinstance(payload.get("prompt"), str):
         digest.update(b"text")
         sample = payload["prompt"][:4096]
-        tokens = text_tokens(sample)
+        tokens = count_text(sample)
         if tokens >= 64:
             digest.update(sample.encode("utf-8", errors="surrogatepass"))
             hints.append((digest.digest(), tokens))
@@ -197,13 +213,11 @@ def parse_payload(body):
     return payload if isinstance(payload, dict) else None
 
 
-def estimate_work(body, context_len, use_prefix):
-    return estimate_payload(parse_payload(body), len(body), context_len, use_prefix)
+def estimate_work(body, context_len, use_prefix, *, estimator="legacy", path=None):
+    return estimate_payload(parse_payload(body), len(body), context_len, use_prefix, estimator=estimator, path=path)
 
 
-def estimate_payload(payload, body_size, context_len, use_prefix):
-    if payload is None:
-        return None
+def legacy_token_counts(payload, body_size, context_len):
     messages = payload.get("messages")
     prompt = payload.get("prompt")
     prompts = 1
@@ -236,8 +250,79 @@ def estimate_payload(payload, body_size, context_len, use_prefix):
     choices = payload.get("n", 1)
     choices = min(128, max(1, choices)) if type(choices) is int else 1
     remaining = min(max(0, budget) * prompts, context_len * prompts - prompt_size) * choices
+    return prompt_size, remaining
+
+
+def chat_prompt_estimate(payload, body_size):
+    messages = payload.get("messages")
+    tokens = 0
+    if isinstance(messages, list) and messages:
+        sampled = messages[:256]
+        for message in sampled:
+            if not isinstance(message, dict):
+                continue
+            content = message.get("content")
+            # Approximate role delimiters, newlines, and an optional name.
+            tokens += 5 + text_tokens_v2(content) + text_tokens_v2(message.get("name"))
+            if isinstance(content, list):
+                tokens += sum(text_tokens_v2(part.get("text")) for part in content[:256]
+                              if isinstance(part, dict))
+        tokens = tokens * len(messages) // len(sampled)
+    if payload.get("continue_final_message") is True:
+        tokens = max(0, tokens - 2)
+    elif payload.get("add_generation_prompt") is not False:
+        tokens += 3
+        options = payload.get("chat_template_kwargs")
+        if isinstance(options, dict) and options.get("enable_thinking") is False:
+            tokens += 4
+    if payload.get("add_special_tokens") is True:
+        tokens += 1
+    if any(payload.get(field) for field in ("tools", "documents", "chat_template")):
+        tokens = max(tokens, (body_size + 3) // 4)
+    return tokens
+
+
+def token_counts_v2(payload, body_size, context_len, path):
+    chat = (path == CHAT_PATH) if path is not None else isinstance(payload.get("messages"), list)
+    truncation = payload.get("truncate_prompt_tokens")
+    prompt_limit = min(context_len, truncation) if type(truncation) is int and truncation >= 0 else context_len
+    prompts = 1
+    if chat:
+        prompt_size = min(chat_prompt_estimate(payload, body_size), prompt_limit)
+        budget = payload.get("max_completion_tokens")
+        if type(budget) is not int:
+            budget = payload.get("max_tokens")
+    else:
+        prompt = payload.get("prompt")
+        batch = prompt if isinstance(prompt, list) and prompt and type(prompt[0]) is not int else [prompt]
+        sampled = batch[:256]
+        prompts = len(batch)
+        prompt_size = sum(min(len(value) if isinstance(value, list) else text_tokens_v2(value), prompt_limit)
+                          for value in sampled)
+        prompt_size = prompt_size * prompts // len(sampled)
+        # The pinned Completions endpoint only consumes max_tokens, defaulting to 16.
+        budget = payload.get("max_tokens", 16)
+    if type(budget) is not int:
+        budget = 256
+    choices = payload.get("n", 1)
+    choices = min(128, max(1, choices)) if type(choices) is int else 1
+    # Only bound by the absolute context limit. Prefill is an estimate and
+    # must not cancel a real generation reservation when it reaches that limit.
+    output = min(max(0, budget), context_len) * prompts * choices
+    return max(1, prompt_size), output
+
+
+def estimate_payload(payload, body_size, context_len, use_prefix, *, estimator="legacy", path=None):
+    if payload is None:
+        return None
+    if estimator == "v2":
+        prompt_size, remaining = token_counts_v2(payload, body_size, context_len, path)
+        count_text = text_tokens_v2
+    else:
+        prompt_size, remaining = legacy_token_counts(payload, body_size, context_len)
+        count_text = text_tokens
     try:
-        hints = prefix_hints(payload) if use_prefix else ()
+        hints = prefix_hints(payload, count_text) if use_prefix else ()
     except (ValueError, RecursionError):
         hints = ()
     return RequestWork(prompt_size, remaining, hints)
@@ -330,6 +415,9 @@ class Router:
         self.policy = os.getenv("ROUTER_POLICY", "requests")
         if self.policy not in POLICIES:
             raise ValueError(f"ROUTER_POLICY must be one of {', '.join(sorted(POLICIES))}.")
+        self.estimator = os.getenv("ROUTER_ESTIMATOR", "legacy")
+        if self.estimator not in ESTIMATORS:
+            raise ValueError(f"ROUTER_ESTIMATOR must be one of {', '.join(sorted(ESTIMATORS))}.")
         adaptive = os.getenv("ROUTER_ADAPTIVE", "0")
         if adaptive not in ("0", "1"):
             raise ValueError("ROUTER_ADAPTIVE must be 0 or 1.")
@@ -548,10 +636,11 @@ class Router:
             work = None
             if body and identity and (self.policy != "requests" or adaptive_post):
                 payload = parse_payload(body)
-                work = estimate_payload(payload, len(body), self.context_len, self.policy in ("prefix", "hybrid"))
-                if self.policy == "requests" and request.path == "/v1/chat/completions":
+                work = estimate_payload(payload, len(body), self.context_len, self.policy in ("prefix", "hybrid"),
+                                        estimator=self.estimator, path=request.path)
+                if self.policy == "requests" and request.path == CHAT_PATH:
                     key = payload_session_key(payload)
-            elif body and identity and request.path == "/v1/chat/completions":
+            elif body and identity and request.path == CHAT_PATH:
                 key = session_key(body)
             if work is not None and self.policy != "requests":
                 first, reason = self.select_experimental(work, self.backends)
@@ -583,6 +672,8 @@ class Router:
                              policy=self.policy, decision_us=elapsed / 1000)
                 if work is not None:
                     event.update(estimated_prompt_tokens=work.prompt, estimated_output_budget=work.output)
+                    if self.estimator == "v2":
+                        event["estimator"] = self.estimator
             if first is None:
                 if event is not None:
                     self.log_event({**event, "status": 429, "reason": reason})
@@ -738,6 +829,7 @@ class Router:
             "in_flight": self.in_flight,
             "rejected": self.rejected,
             "policy": self.policy,
+            "estimator": self.estimator,
             "adaptive": {"enabled": self.adaptive},
             "backends": [asdict(backend) for backend in self.backends],
         }
@@ -781,7 +873,7 @@ def create_app() -> web.Application:
         handler_args={"handler_cancellation": True, "auto_decompress": False},
     )
     app.cleanup_ctx.append(router.client_session)
-    app.router.add_post("/v1/chat/completions", router.proxy)
+    app.router.add_post(CHAT_PATH, router.proxy)
     app.router.add_post("/v1/completions", router.proxy)
     app.router.add_get("/v1/models", router.proxy, allow_head=False)
     app.router.add_get("/health", router.health)

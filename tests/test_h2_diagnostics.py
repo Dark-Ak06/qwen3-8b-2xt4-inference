@@ -11,6 +11,7 @@ from threading import Event, Thread
 import unittest
 import zipfile
 
+from scripts.checkpoint import check_checkpoint
 from scripts.h2_experiment import ROOT, archive, check_headroom, config_for, profiled_launch, run_logged
 from scripts.h2_metrics import SPEC_COUNTS, SPEC_POSITION, capture, speculative_by_scenario
 from server.router import first_token
@@ -85,6 +86,46 @@ class H2DiagnosticsTests(unittest.TestCase):
         for i, expected in enumerate(changes, 1):
             self.assertEqual(config_for(f"H5.{i}"), {**control, **expected})
         self.assertEqual(config_for("H5.8"), {**config_for("H4.0"), "router_adaptive": 1})
+
+    def test_h6_profiles_and_compressed_tensor_metadata(self):
+        control = config_for("H6.1")
+        self.assertEqual(control, config_for("H4.0"))
+        self.assertEqual(config_for("H6.6"), {**control, "quantization": "compressed-tensors"})
+        self.assertEqual(config_for("H6.7"), {**config_for("H5.7"), "router_estimator": "v2"})
+        self.assertEqual(config_for("H6.8"), {**config_for("H5.5"), "router_estimator": "v2"})
+        self.assertNotIn("max_num_seqs", config_for("H6.5"))
+        weights = {"type": "int", "num_bits": 4, "group_size": 128, "symmetric": True}
+        metadata = {"model_type": "qwen3", "num_hidden_layers": 36, "hidden_size": 4096,
+                    "quantization_config": {"quant_method": "compressed-tensors", "format": "pack-quantized",
+                                            "config_groups": {"group_0": {"weights": weights}}}}
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            config = path / "config.json"
+            config.write_text(json.dumps(metadata))
+            check_checkpoint(path, "compressed-tensors")
+            weights["num_bits"] = 8
+            config.write_text(json.dumps(metadata))
+            with self.assertRaisesRegex(ValueError, "group-128 INT4"):
+                check_checkpoint(path, "compressed-tensors")
+
+    def test_h6_profiles_accept_pinned_graph_log_and_direct_fp16(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            for index in range(2):
+                (path / f"replica_{index}.log").write_text(
+                    "non-default args: {'max_num_seqs': 32, 'max_num_batched_tokens': 2048, "
+                    "'max_model_len': 8192, 'gpu_memory_utilization': 0.9, "
+                    "'compilation_config': {'cudagraph_mode': <CUDAGraphMode.NONE: 0>}}\n"
+                    "compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, "
+                    "'cudagraph_mode': <CUDAGraphMode.NONE: 0>}\nGPU KV cache size: 44,032 tokens\n"
+                )
+            self.assertEqual(len(profiled_launch(path, config_for("H6.3"))), 2)
+            (path / "replica_0.log").write_text(
+                "non-default args: {'tensor_parallel_size': 2, 'dtype': 'half'}\n"
+                "GPU KV cache size: 65,536 tokens\n"
+            )
+            profiles = profiled_launch(path, config_for("H6.5"))
+            self.assertEqual([profile["kv_capacity_tokens"] for profile in profiles], [65536])
 
     def test_speculation_counters_exclude_prior_work_and_check_window_bounds(self):
         samples = []

@@ -21,9 +21,9 @@ set +a
 python=${PYTHON_BIN:-python3}
 
 case "$QUANT" in
-    awq|gptq) quant_args=(--quantization "$QUANT") ;;
+    awq|gptq|compressed-tensors) quant_args=(--quantization "$QUANT") ;;
     none) quant_args=() ;;
-    *) fail 'QUANT must be awq, gptq, or none.' ;;
+    *) fail 'QUANT must be awq, gptq, compressed-tensors, or none.' ;;
 esac
 case "${ENABLE_PREFIX_CACHING,,}" in
     1|true|yes|on) prefix_flag=--enable-prefix-caching ;;
@@ -31,11 +31,13 @@ case "${ENABLE_PREFIX_CACHING,,}" in
     *) fail 'ENABLE_PREFIX_CACHING must be true or false.' ;;
 esac
 [[ $REPLICA_COUNT == 1 || $REPLICA_COUNT == 2 ]] || fail 'REPLICA_COUNT must be 1 or 2.'
+[[ $TENSOR_PARALLEL_SIZE == 1 || ( $TENSOR_PARALLEL_SIZE == 2 && $REPLICA_COUNT == 1 ) ]] \
+    || fail 'TENSOR_PARALLEL_SIZE must be 1, or 2 with one replica.'
 [[ $START_FOREGROUND == 0 || $START_FOREGROUND == 1 ]] || fail 'START_FOREGROUND must be 0 or 1.'
 read -r -a gpu_devices <<< "${GPU_DEVICES//,/ }"
-((${#gpu_devices[@]} >= REPLICA_COUNT)) || fail 'GPU_DEVICES must list a device for each replica.'
-if ((REPLICA_COUNT == 2)); then
-    [[ ${gpu_devices[0]} != "${gpu_devices[1]}" ]] || fail 'Replicas must use distinct GPU devices.'
+((${#gpu_devices[@]} >= REPLICA_COUNT * TENSOR_PARALLEL_SIZE)) || fail 'GPU_DEVICES must list a device for each worker.'
+if ((REPLICA_COUNT == 2 || TENSOR_PARALLEL_SIZE == 2)); then
+    [[ ${gpu_devices[0]} != "${gpu_devices[1]}" ]] || fail 'Workers must use distinct GPU devices.'
 fi
 
 read -r -a ports <<< "${PORTS//,/ }"
@@ -55,6 +57,14 @@ read -r -a eagle_replicas <<< "${EAGLE3_REPLICAS//,/ }"
 eagle_enabled=(0 0)
 speculative_args=()
 engine_overrides=()
+[[ $ENFORCE_EAGER == 0 || $ENFORCE_EAGER == 1 ]] || fail 'ENFORCE_EAGER must be 0 or 1.'
+[[ $DISABLE_CUDAGRAPHS == 0 || $DISABLE_CUDAGRAPHS == 1 ]] || fail 'DISABLE_CUDAGRAPHS must be 0 or 1.'
+if ((ENFORCE_EAGER)); then
+    engine_overrides+=(--enforce-eager)
+fi
+if ((DISABLE_CUDAGRAPHS)); then
+    engine_overrides+=(--compilation-config '{"cudagraph_mode":"NONE"}')
+fi
 if [[ -n $LONG_PREFILL_TOKEN_THRESHOLD ]]; then
     [[ $LONG_PREFILL_TOKEN_THRESHOLD =~ ^[1-9][0-9]*$ ]] || fail 'LONG_PREFILL_TOKEN_THRESHOLD must be a positive integer.'
     engine_overrides+=(--long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD")
@@ -171,7 +181,7 @@ for ((id = 0; id < REPLICA_COUNT; id++)); do
     log="$START_LOG_DIR/replica_$id.log"
     replica_logs+=("$log")
     args=(--host 127.0.0.1 --port "${service_ports[id]}" --served-model-name qwen3-8b
-        --dtype half --tensor-parallel-size 1 --max-num-seqs "$MAX_NUM_SEQS"
+        --dtype half --tensor-parallel-size "$TENSOR_PARALLEL_SIZE" --max-num-seqs "$MAX_NUM_SEQS"
         --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-model-len "$MAX_MODEL_LEN"
         --gpu-memory-utilization "$GPU_MEM_UTIL" --cpu-offload-gb "$CPU_OFFLOAD_GB"
         --attention-backend "$ATTENTION_BACKEND" --enable-chunked-prefill
@@ -182,7 +192,11 @@ for ((id = 0; id < REPLICA_COUNT; id++)); do
     if [[ -n ${ROUTER_EVENT_LOG:-} ]]; then
         args+=(--enable-request-id-headers)
     fi
-    CUDA_VISIBLE_DEVICES=${gpu_devices[id]} setsid "$python" -u -m vllm.entrypoints.cli.main serve "$MODEL_DIR" \
+    devices=${gpu_devices[id]}
+    if ((TENSOR_PARALLEL_SIZE == 2)); then
+        devices=${gpu_devices[0]},${gpu_devices[1]}
+    fi
+    CUDA_VISIBLE_DEVICES=$devices setsid "$python" -u -m vllm.entrypoints.cli.main serve "$MODEL_DIR" \
         "${args[@]}" </dev/null >"$log" 2>&1 &
     pids+=("$!")
 done

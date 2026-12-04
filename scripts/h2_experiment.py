@@ -20,6 +20,8 @@ import time
 from uuid import uuid4
 import zipfile
 
+from scripts.checkpoint import PUBLIC_CHECKPOINTS
+from scripts.experiment_history import update_history
 from scripts.h2_metrics import capture, get, selected_gauges, speculative_by_scenario
 from scripts.notebook_venv import ensure_venv
 
@@ -37,6 +39,11 @@ EXPERIMENT_ENV = {
     "ngram_lookup_min": "NGRAM_LOOKUP_MIN",
     "ngram_lookup_max": "NGRAM_LOOKUP_MAX",
     "router_adaptive": "ROUTER_ADAPTIVE",
+    "router_estimator": "ROUTER_ESTIMATOR",
+    "enforce_eager": "ENFORCE_EAGER",
+    "disable_cudagraphs": "DISABLE_CUDAGRAPHS",
+    "tensor_parallel_size": "TENSOR_PARALLEL_SIZE",
+    "quantization": "QUANT",
 }
 PORTS = (8000, 8001, 8002)
 ROUTER = "http://127.0.0.1:8000"
@@ -64,11 +71,15 @@ def write_json(path, value):
 def config_for(name):
     path = ROOT / "configs/experiments" / f"{name}.json"
     config = json.loads(path.read_text())
+    if not config["scenarios"] or set(config["scenarios"]) - set(SCENARIOS):
+        raise ValueError(f"Invalid screening scenarios in {name}")
+    if config.get("architecture") == "organizer_fp16_tp2":
+        if config.keys() != {"architecture", "scenarios"}:
+            raise ValueError("Organizer FP16 TP2 must use the original launch arguments.")
+        return config
     seq, batch = config["max_num_seqs"], config["max_num_batched_tokens"]
     if type(seq) is not int or type(batch) is not int or not 0 < seq <= batch <= 8192:
         raise ValueError(f"Invalid scheduler limits in {name}")
-    if not config["scenarios"] or set(config["scenarios"]) - set(SCENARIOS):
-        raise ValueError(f"Invalid screening scenarios in {name}")
     if "gpu_mem_util" in config and config["gpu_mem_util"] not in (0.90, 0.93, 0.95):
         raise ValueError(f"Unsupported GPU memory target in {name}")
     if config.get("router_policy", "requests") not in ("requests", "tokens", "kv", "prefix", "hybrid"):
@@ -76,8 +87,18 @@ def config_for(name):
     for field, limit in (("long_prefill_token_threshold", batch), ("max_num_active_seqs", seq), ("ngram_tokens", 5)):
         if field in config and (type(config[field]) is not int or not 0 < config[field] <= limit):
             raise ValueError(f"Invalid {field} in {name}")
-    if "router_adaptive" in config and (type(config["router_adaptive"]) is not int or config["router_adaptive"] not in (0, 1)):
-        raise ValueError(f"Invalid router_adaptive flag in {name}")
+    for flag in ("router_adaptive", "enforce_eager", "disable_cudagraphs", "disable_prefix_caching"):
+        if flag in config and (type(config[flag]) is not int or config[flag] not in (0, 1)):
+            raise ValueError(f"Invalid {flag} in {name}")
+    if config.get("router_estimator", "legacy") not in ("legacy", "v2"):
+        raise ValueError(f"Unsupported router estimator in {name}")
+    if config.get("quantization", "awq") not in PUBLIC_CHECKPOINTS:
+        raise ValueError(f"Expected a pinned public checkpoint in {name}")
+    if type(tp := config.get("tensor_parallel_size", 1)) is not int or tp not in (1, 2):
+        raise ValueError(f"Unsupported tensor-parallel configuration in {name}")
+    if tp == 2 and (config.get("router_adaptive") or config.get("router_policy", "requests") != "requests"
+                    or "ngram_tokens" in config or "router_estimator" in config):
+        raise ValueError("The direct TP2 comparison has no router or speculative decoding.")
     low, high = config.get("ngram_lookup_min", 2), config.get("ngram_lookup_max", 4)
     if type(low) is not int or type(high) is not int or not 1 <= low <= high:
         raise ValueError(f"Invalid n-gram lookup bounds in {name}")
@@ -178,10 +199,10 @@ def wait_for(predicate, server, seconds, message):
     raise TimeoutError(message)
 
 
-def drained():
-    if json.loads(get(ROUTER + "/stats"))["in_flight"]:
+def drained(backends=BACKENDS, router=ROUTER):
+    if router and json.loads(get(router + "/stats"))["in_flight"]:
         return False
-    for backend in BACKENDS:
+    for backend in backends:
         gauges = {sample["name"]: sample["value"] for sample in selected_gauges(get(backend + "/metrics"))}
         if any(gauges.get(f"vllm:num_requests_{phase}") != 0 for phase in ("running", "waiting")):
             return False
@@ -190,15 +211,33 @@ def drained():
 
 def profiled_launch(launch, config):
     profiles = []
-    for index in range(2):
+    original = config.get("architecture") == "organizer_fp16_tp2"
+    tp = 2 if original else config.get("tensor_parallel_size", 1)
+    for index in range(1 if tp == 2 else 2):
         log = (launch / f"replica_{index}.log").read_text(encoding="utf-8")
         line = next((line for line in log.splitlines() if "non-default args: " in line), None)
         capacity = re.search(r"GPU KV cache size: ([0-9,]+) tokens", log)
         if line is None or capacity is None:
             raise RuntimeError(f"Replica {index} did not log its launch settings and capacity.")
-        args = ast.literal_eval(line.split("non-default args: ", 1)[1])
-        if any(args.get(key) != config[key] for key in ("max_num_seqs", "max_num_batched_tokens")):
+        recorded = line.split("non-default args: ", 1)[1]
+        recorded = re.sub(r"('cudagraph_mode'\s*:\s*)<CUDAGraphMode\.([A-Z_]+):\s*[^>]+>", r"\1'\2'", recorded)
+        args = ast.literal_eval(recorded)
+        if tp == 2 and (args.get("tensor_parallel_size") != 2 or args.get("dtype") != "half"):
+            raise RuntimeError("Expected half-precision TP2 on both cards.")
+        if not original and any(args.get(key) != config[key] for key in ("max_num_seqs", "max_num_batched_tokens")):
             raise RuntimeError(f"Replica {index} scheduler limits differ from the experiment.")
+        if "quantization" in config and args.get("quantization") != config["quantization"]:
+            raise RuntimeError(f"Replica {index} quantization differs from the experiment.")
+        if config.get("quantization") == "compressed-tensors" and "Using MarlinLinearKernel for CompressedTensorsWNA16" not in log:
+            raise RuntimeError(f"Replica {index} did not select the expected Marlin W4A16 kernel.")
+        if config.get("enforce_eager") and args.get("enforce_eager") is not True:
+            raise RuntimeError(f"Replica {index} did not apply eager execution.")
+        if config.get("disable_prefix_caching") and args.get("enable_prefix_caching") is not False:
+            raise RuntimeError(f"Replica {index} did not disable prefix caching.")
+        if config.get("disable_cudagraphs"):
+            compilation = next((line for line in log.splitlines() if "compilation_config=" in line), "")
+            if "<CUDAGraphMode.NONE:" not in compilation or "<CompilationMode.VLLM_COMPILE:" not in compilation:
+                raise RuntimeError(f"Replica {index} failed to disable CUDA Graphs while retaining compilation.")
         if "gpu_mem_util" in config and args.get("gpu_memory_utilization") != config["gpu_mem_util"]:
             raise RuntimeError(f"Replica {index} memory target differs from the experiment.")
         for option in ("long_prefill_token_threshold", "max_num_active_seqs"):
@@ -212,7 +251,7 @@ def profiled_launch(launch, config):
             if any(proposed.get(key) != value for key, value in expected.items()):
                 raise RuntimeError(f"Replica {index} did not apply the requested n-gram configuration.")
         tokens = int(capacity[1].replace(",", ""))
-        if tokens < args["max_model_len"]:
+        if not original and tokens < args["max_model_len"]:
             raise RuntimeError(f"Replica {index} has insufficient KV capacity for the configured context.")
         profiles.append({"replica": index, "args": args, "kv_capacity_tokens": tokens,
                          "kernel_lines": [line for line in log.splitlines() if "Using " in line
@@ -303,8 +342,13 @@ def archive(output):
     return destination
 
 
-def experiment(name, output, scratch, scenario=None, full=False, quality_only=False, reference_dependencies=False):
+def experiment(name, output, scratch, scenario=None, full=False, quality_only=False,
+               reference_dependencies=False, cold_compile=False, history=None):
     config = config_for(name)
+    original_fp16 = config.get("architecture") == "organizer_fp16_tp2"
+    direct = original_fp16 or config.get("tensor_parallel_size") == 2
+    engine_urls = (ROUTER,) if direct else BACKENDS
+    router_url = None if direct else ROUTER
     if scenario is not None and scenario not in config["scenarios"]:
         raise ValueError(f"{name} does not cover {scenario}")
     scenarios = [] if quality_only else [FULL] if full else [scenario] if scenario else config["scenarios"]
@@ -331,9 +375,14 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
             raise RuntimeError("Select two Tesla T4 GPUs with the CUDA 13 compatible driver.")
         if not ports_free() or not gpu_idle():
             raise RuntimeError("Service ports and both GPUs must be idle before starting.")
-        if disk_usage(scratch).free < 15 * 1024**3:
-            raise RuntimeError("The scratch volume needs at least 15 GiB free for packages, caches and AWQ weights.")
-        requested = {"experiment": name, **config, "mode": mode, "selected_scenarios": scenarios}
+        minimum_space = 22 if original_fp16 else 15
+        if disk_usage(scratch).free < minimum_space * 1024**3:
+            raise RuntimeError(f"The scratch volume needs at least {minimum_space} GiB free for weights and packages.")
+        requested = {"experiment": name, **config, "mode": mode, "selected_scenarios": scenarios,
+                     "cold_compile": cold_compile}
+        if not original_fp16:
+            checkpoint_repo, checkpoint_rev = PUBLIC_CHECKPOINTS[config.get("quantization", "awq")]
+            requested.update(model_repository=checkpoint_repo, model_revision=checkpoint_rev)
         if reference_dependencies:
             requested["dependency_constraints_sha256"] = hashlib.sha256(REFERENCE_CONSTRAINTS.read_bytes()).hexdigest()
         write_json(output / "requested_config.json", requested)
@@ -346,37 +395,59 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
                    PIP_CACHE_DIR=str(scratch / "pip-cache"), XDG_CACHE_HOME=str(scratch / "cache"),
                    VLLM_LOGGING_LEVEL="INFO",
                    VLLM_CACHE_ROOT=str(scratch / "vllm-cache"), CUDA_DEVICE_ORDER="PCI_BUS_ID")
+        if cold_compile:
+            cache = scratch / "cold-compile" / output.name
+            env.update(VLLM_CACHE_ROOT=str(cache), TORCHINDUCTOR_CACHE_DIR=str(cache / "torchinductor"),
+                       TRITON_CACHE_DIR=str(cache / "triton"))
         python = ensure_venv(scratch / "venv", output, env, run_logged)
         if reference_dependencies:
             env["PIP_CONSTRAINT"] = str(REFERENCE_CONSTRAINTS)
         env.update(PATH=str(python.parent) + os.pathsep + env["PATH"], PYTHON_BIN=str(python),
                    START_FOREGROUND="1", START_LOG_DIR=str(launch), ROUTER_EVENT_LOG=str(launch / "router_events.jsonl"),
-                   GPU_DEVICES=",".join(row[1] for row in initial), WHEELS_DIR="",
-                   MAX_NUM_SEQS=str(config["max_num_seqs"]), MAX_NUM_BATCHED_TOKENS=str(config["max_num_batched_tokens"]))
+                   GPU_DEVICES=",".join(row[1] for row in initial), WHEELS_DIR="")
+        if not original_fp16:
+            env.update(MAX_NUM_SEQS=str(config["max_num_seqs"]), MAX_NUM_BATCHED_TOKENS=str(config["max_num_batched_tokens"]))
+        if direct:
+            env.update(REPLICA_COUNT="1")
+        if config.get("disable_prefix_caching"):
+            env["ENABLE_PREFIX_CACHING"] = "false"
         env.update({variable: str(config[field]) for field, variable in EXPERIMENT_ENV.items() if field in config})
         run_logged([python, "-m", "pip", "install", "wrapt", "pyarrow"], output / "dependencies.log", env, 240)
         started = time.monotonic()
-        server = spawn(["bash", "scripts/start.sh"], launch / "startup.log", env)
-        wait_for(lambda: get(ROUTER + "/health") is not None, server, 900, "Startup health deadline expired")
+        if original_fp16:
+            model = str(scratch.resolve() / "fp16-models" / "Qwen3-8B")
+            if not re.fullmatch(r"/[A-Za-z0-9_./-]+", model):
+                raise ValueError("Use a simple absolute scratch path for the organizer launcher.")
+            env.update(MODEL_DIR=model, PORT=str(PORTS[0]), CUDA_VISIBLE_DEVICES=env["GPU_DEVICES"],
+                       QUANT="none", TENSOR_PARALLEL_SIZE="2")
+            server = spawn(["bash", "organizers/serve_baseline.sh"], launch / "replica_0.log", env)
+        else:
+            server = spawn(["bash", "scripts/start.sh"], launch / "startup.log", env)
+        wait_for(lambda: get(ROUTER + "/health") is not None, server, 1200 if original_fp16 else 900,
+                 "Startup health deadline expired")
         ready = gpu_state()
-        router = json.loads(get(ROUTER + "/stats"))
+        router = json.loads(get(router_url + "/stats")) if router_url else {}
         policy = router.get("policy")
         adaptive = router.get("adaptive", {}).get("enabled", False)
-        if "router_policy" in config and policy != config["router_policy"]:
+        if router_url and "router_policy" in config and policy != config["router_policy"]:
             raise RuntimeError("Router did not apply the requested experimental policy.")
         if adaptive != bool(config.get("router_adaptive", 0)):
             raise RuntimeError("Router did not apply the requested adaptive scheduling setting.")
+        estimator = router.get("estimator", "legacy")
+        if estimator != config.get("router_estimator", "legacy"):
+            raise RuntimeError("Router did not apply the requested workload estimator.")
         write_json(launch / "ready.json", {"seconds_to_health": time.monotonic() - started, "gpus": ready,
                                           "router_policy": policy, "router_adaptive": adaptive,
+                                          "router_estimator": estimator if router_url else None,
                                           "profiles": profiled_launch(launch, config)})
-        require_sampled_headroom = "gpu_mem_util" in config or name.startswith(("H4.", "H5."))
+        require_sampled_headroom = "gpu_mem_util" in config or name.startswith(("H4.", "H5.", "H6."))
         minimum_mib = 768 if require_sampled_headroom else 512
         check_headroom(ready, minimum_mib)
         run_logged([python, "-m", "pip", "freeze"], output / "installed_packages.log", env, 30)
         run_logged([python, "-m", "pip", "check"], output / "dependency_check.log", env, 30)
         selected = run_path(str(ROOT / "organizers/score.py"))
         for case in [FULL] if quality_only else scenarios:
-            wait_for(drained, server, 45, "Queues did not drain before benchmarking.")
+            wait_for(lambda: drained(engine_urls, router_url), server, 45, "Queues did not drain before benchmarking.")
             group = "quality" if quality_only else "full" if full else case
             metrics = output / "metrics" / group
             metrics.mkdir(parents=True)
@@ -386,13 +457,13 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
             if quality_only:
                 command.append("--quality-only")
             with ThreadPoolExecutor(max_workers=1) as worker:
-                collector = worker.submit(capture, metrics, BACKENDS, ROUTER, stop, final_sample=bool(speculative))
+                collector = worker.submit(capture, metrics, engine_urls, router_url, stop, final_sample=bool(speculative))
                 try:
                     run_logged(command, metrics / "benchmark_driver.log",
                                {**env, "BASE_URL": ROUTER, "RESULTS_DIR": str(output / "benchmark"),
                                 "SCENARIOS": case, "RUN_QUALITY": "1" if full or quality_only else "0"},
                                5000 if full or quality_only else 2200, server)
-                    wait_for(drained, server, 45, "Queues did not drain after benchmarking.")
+                    wait_for(lambda: drained(engine_urls, router_url), server, 45, "Queues did not drain after benchmarking.")
                 finally:
                     stop.set()
                     collector.result()
@@ -422,7 +493,8 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
                 write_json(output / "cleanup.json", {"error": str(exc)})
                 if failure is None:
                     failure = exc
-        summary = {"experiment": name, "mode": mode, "status": "failed" if failure is not None else "complete",
+        summary = {"experiment": name, "attempt": output.name, "mode": mode,
+                   "status": "failed" if failure is not None else "complete",
                    "quality": quality_summary, "rows": rows}
         if failure is not None:
             summary["error"] = str(failure)
@@ -445,13 +517,15 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
         (output / "diagnostic_report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
         print("\n".join(report), flush=True)
         archive(output)
+        if history is not None:
+            update_history(history, [output])
     if failure is not None:
         raise failure
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[2345].*.json")))
+    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[23456].*.json")))
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--scenario", choices=SCENARIOS)
     selection.add_argument("--full", action="store_true")
@@ -459,11 +533,13 @@ def main():
     parser.add_argument("--output-root", type=Path, default=Path("/kaggle/working/h2_diagnostics"))
     parser.add_argument("--scratch", type=Path, default=Path("/tmp/qwen-h2"))
     parser.add_argument("--reference-dependencies", action="store_true", help="Use the archived H4.7 dependency constraints.")
+    parser.add_argument("--cold-compile", action="store_true", help="Isolate compiler caches for this attempt.")
+    parser.add_argument("--history", type=Path, help="Merge the attempt into a persistent comparison CSV.")
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
     experiment(args.experiment, args.output_root / f"{args.experiment}-{tag}", args.scratch,
-               args.scenario, args.full, args.quality_only, args.reference_dependencies)
+               args.scenario, args.full, args.quality_only, args.reference_dependencies, args.cold_compile, args.history)
 
 
 if __name__ == "__main__":

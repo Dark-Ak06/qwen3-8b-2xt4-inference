@@ -65,6 +65,8 @@ To try the HTTP endpoints manually, start two instances of `tools/mock_backend.p
 
 ## Benchmark runs
 
+Start [the H6 Quality-first notebook](notebooks/sixth_gpu_optimization.ipynb) for AWQ reproducibility, pinned GPTQ and FP16 TP2 controls, and recovery of earlier experiment history. [H5 diagnostics](docs/experiments/H5_diagnostic_report.md) · [H6 plan](docs/experiments/H6_optimization_plan.md)
+
 Use [the H5 Kaggle notebook](notebooks/fifth_gpu_optimization.ipynb) for matched H4.7 comparisons, n-gram tuning, adaptive scheduling, and Quality-only or full evaluation. [H4 results](docs/experiments/H4_diagnostic_report.md) · [H5 plan](docs/experiments/H5_optimization_plan.md)
 
 For H4, use [the advanced screening notebook](notebooks/fourth_gpu_optimization.ipynb). It supports same-scenario controls and full Quality plus all four scenarios for a finalist. See the [verified H3 diagnostics and scorer analysis](docs/experiments/H3_diagnostic_report.md) and [H4 execution plan](docs/experiments/H4_optimization_plan.md).

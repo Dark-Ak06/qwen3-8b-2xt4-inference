@@ -6,6 +6,10 @@ import sys
 
 AWQ_REPO = "Qwen/Qwen3-8B-AWQ"
 AWQ_REVISION = "4da05a8edb55c6046cce958586c33b61da07bb79"
+GPTQ_CT_REPO = "jy395/Qwen3-8B-gptq-w4a16-c1"
+GPTQ_CT_REVISION = "27631508be0beaa85aeb83af4f45e407cfc7e701"
+PUBLIC_CHECKPOINTS = {"awq": (AWQ_REPO, AWQ_REVISION),
+                      "compressed-tensors": (GPTQ_CT_REPO, GPTQ_CT_REVISION)}
 
 
 def check_checkpoint(path: Path, method: str) -> None:
@@ -27,24 +31,36 @@ def check_checkpoint(path: Path, method: str) -> None:
         raise ValueError(f"Expected INT4 for QUANT={method}.")
     if method == "awq" and str(quant.get("version", "gemm")).lower() != "gemm":
         raise ValueError("Expected GEMM-packed AWQ weights.")
+    if method == "compressed-tensors":
+        groups = quant.get("config_groups") or {}
+        if quant.get("format") != "pack-quantized" or not groups:
+            raise ValueError("Expected pack-quantized W4A16 metadata.")
+        for group in groups.values():
+            weights = group.get("weights") or {}
+            if (weights.get("type"), weights.get("num_bits"), weights.get("group_size"),
+                    weights.get("symmetric")) != ("int", 4, 128, True) or group.get("input_activations") is not None:
+                raise ValueError("Expected symmetric group-128 INT4 weights with unquantized activations.")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Resolve and validate the local serving checkpoint.")
-    parser.add_argument("method", choices=("awq", "gptq", "none"))
+    parser.add_argument("method", choices=("awq", "gptq", "compressed-tensors", "none"))
     parser.add_argument("path", nargs="?", type=Path)
     args = parser.parse_args()
     path = args.path
     try:
         if path is None:
-            if args.method != "awq":
+            if args.method not in PUBLIC_CHECKPOINTS:
                 raise ValueError(f"Set MODEL_DIR to a matching checkpoint for QUANT={args.method}.")
             from huggingface_hub import snapshot_download
 
-            print(f"Using {AWQ_REPO} at {AWQ_REVISION}", file=sys.stderr)
+            repo, revision = PUBLIC_CHECKPOINTS[args.method]
+            print(f"Using {repo} at {revision}", file=sys.stderr)
+            patterns = ["*.json", "*.safetensors", "*.txt", "*.model", "LICENSE", "README.md"]
+            if args.method == "compressed-tensors":
+                patterns.append("*.jinja")
             path = Path(snapshot_download(
-                AWQ_REPO, revision=AWQ_REVISION, token=False,
-                allow_patterns=["*.json", "*.safetensors", "*.txt", "*.model", "LICENSE", "README.md"],
+                repo, revision=revision, token=False, allow_patterns=patterns,
             ))
         check_checkpoint(path, args.method)
     except (OSError, ValueError) as exc:

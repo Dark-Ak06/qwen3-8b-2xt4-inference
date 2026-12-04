@@ -39,6 +39,7 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
             "MAX_INFLIGHT": "64",
             "ROUTER_POLICY": "requests",
             "ROUTER_ADAPTIVE": "0",
+            "ROUTER_ESTIMATOR": "legacy",
             "ROUTER_CAPACITY_TOKENS": "",
             **settings,
         }
@@ -65,7 +66,9 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_models_and_health(self):
         await self.start_stack()
-        self.assertFalse((await self.stats())["adaptive"]["enabled"])
+        stats = await self.stats()
+        self.assertFalse(stats["adaptive"]["enabled"])
+        self.assertEqual(stats["estimator"], "legacy")
         async with self.client.get("/health") as response:
             self.assertEqual(response.status, 200)
         async with self.client.get("/v1/models") as response:
@@ -529,11 +532,53 @@ class RouterTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(response.status, 200)
                     self.assertTrue((await response.json())["ok"])
 
+    async def test_adaptive_v2_reserves_requested_budget_and_sends_original_body(self):
+        arrived = asyncio.Event()
+        release = asyncio.Event()
+        received = []
+
+        async def handler(request):
+            received.append(await request.read())
+            arrived.set()
+            await release.wait()
+            return web.json_response({"ok": True})
+
+        app = web.Application()
+        app.router.add_post(CHAT, handler)
+        body = json.dumps({
+            "messages": [{"role": "user", "content": "A long example " * 3500}],
+            "max_tokens": 111,
+            "max_completion_tokens": 37,
+            "ignore_eos": True,
+        }).encode()
+        with TemporaryDirectory() as temp:
+            log = Path(temp) / "events.jsonl"
+            await self.start_stack([app], ROUTER_ADAPTIVE="1", ROUTER_ESTIMATOR="v2", ROUTER_EVENT_LOG=str(log))
+            task = asyncio.create_task(self.client.post(CHAT, data=body,
+                                                       headers={"Content-Type": "application/json"}))
+            try:
+                await asyncio.wait_for(arrived.wait(), 2)
+                stats = await self.stats()
+                self.assertEqual(stats["policy"], "requests")
+                self.assertEqual(stats["estimator"], "v2")
+                self.assertEqual(stats["backends"][0]["estimated_remaining_output"], 37)
+                self.assertEqual(stats["backends"][0]["estimated_admitted_tokens"], 8192 + 37)
+                self.assertEqual(received, [body])
+            finally:
+                release.set()
+                async with await task as response:
+                    self.assertEqual(response.status, 200)
+                    await response.read()
+            stats = await self.adaptive_state(lambda state: not state["in_flight"])
+            self.assertEqual(stats["backends"][0]["estimated_admitted_tokens"], 0)
+            event = json.loads(log.read_text())
+            self.assertEqual((event["estimator"], event["estimated_output_budget"]), ("v2", 37))
+
 
 class RoutingPolicyTests(unittest.TestCase):
     def create_router(self, policy, **extra):
         with patch.dict(os.environ, {"ROUTER_POLICY": policy, "ROUTER_ADAPTIVE": "0", "PREFERRED_IDLE": "0",
-                                    "ROUTER_CAPACITY_TOKENS": "", **extra}):
+                                    "ROUTER_CAPACITY_TOKENS": "", "ROUTER_ESTIMATOR": "legacy", **extra}):
             return Router()
 
     def test_estimator_preserves_budget_with_token_ids_and_chat(self):
@@ -542,6 +587,48 @@ class RoutingPolicyTests(unittest.TestCase):
         chat = estimate_work(b'{"messages":[{"content":"test"}],"max_completion_tokens":40}', 32, True)
         self.assertEqual((chat.prompt, chat.output), (13, 19))
         self.assertIsNone(estimate_work(b'{', 8192, False))
+
+    def test_v2_estimates_mostly_ascii_prompt_with_sparse_unicode(self):
+        text = "This is a sentence with ordinary English and punctuation. " * 420
+        body = json.dumps({"messages": [{"role": "user", "content": text + "’"}], "max_tokens": 57}).encode()
+        legacy = estimate_work(body, 8192, False)
+        improved = estimate_work(body, 8192, False, estimator="v2")
+        self.assertEqual((legacy.prompt, legacy.output), (8192, 0))
+        self.assertLess(improved.prompt, 8192)
+        self.assertEqual(improved.output, 57)
+
+    def test_v2_accounts_for_chat_framing_without_subtracting_estimated_prefill(self):
+        payload = {
+            "messages": [{"role": "system", "content": "Polite"}, {"role": "user", "content": "x" * 2048}],
+            "max_completion_tokens": 28, "max_tokens": 3, "n": 2,
+        }
+        bounded = estimate_work(json.dumps(payload).encode(), 64, False, estimator="v2")
+        self.assertEqual((bounded.prompt, bounded.output), (64, 56))
+        payload["truncate_prompt_tokens"] = 16
+        truncated = estimate_work(json.dumps(payload).encode(), 64, False, estimator="v2")
+        self.assertEqual((truncated.prompt, truncated.output), (16, 56))
+        short = {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 5}
+        standard = estimate_work(json.dumps(short).encode(), 64, False, estimator="v2")
+        short["chat_template_kwargs"] = {"enable_thinking": False}
+        fenced = estimate_work(json.dumps(short).encode(), 64, False, estimator="v2")
+        self.assertGreater(fenced.prompt, standard.prompt)
+        short["add_generation_prompt"] = False
+        no_header = estimate_work(json.dumps(short).encode(), 64, False, estimator="v2")
+        self.assertLess(no_header.prompt, standard.prompt)
+        self.assertEqual({standard.output, fenced.output, no_header.output}, {5})
+
+    def test_v2_estimates_each_completion_batch_prompt_and_choice(self):
+        short = [1, 2]
+        long = list(range(40))
+        payload = {"prompt": [long, short], "truncate_prompt_tokens": 8, "max_tokens": 11,
+                   "max_completion_tokens": 3, "n": 2}
+        work = estimate_work(json.dumps(payload).encode(), 32, False, estimator="v2", path=COMPLETIONS)
+        self.assertEqual((work.prompt, work.output), (10, 44))
+        payload["prompt"] = ["First prompt", "Another prompt"]
+        self.assertEqual(estimate_work(json.dumps(payload).encode(), 32, False, estimator="v2").output, 44)
+        self.assertEqual(estimate_work(b'{"prompt":[1,2,3]}', 32, False, estimator="v2").output, 16)
+        zero = estimate_work(b'{"prompt":[1,2,3],"max_tokens":0}', 32, False, estimator="v2")
+        self.assertEqual((zero.prompt, zero.output), (3, 0))
 
     def test_kv_stale_or_missing_falls_back_to_work_and_uses_capacity(self):
         router = self.create_router("kv", ROUTER_CAPACITY_TOKENS="40000,20000")

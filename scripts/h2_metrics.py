@@ -58,12 +58,13 @@ def capture(output, backends, router, stop, interval=5, final_sample=False):
                 except (OSError, ValueError) as exc:
                     sample["error"] = type(exc).__name__
                 structured.write(json.dumps(sample) + "\n")
-            sample = {"timestamp_unix": time()}
-            try:
-                sample["stats"] = json.loads(get(router + "/stats"))
-            except (OSError, ValueError) as exc:
-                sample["error"] = type(exc).__name__
-            routing.write(json.dumps(sample) + "\n")
+            if router:
+                sample = {"timestamp_unix": time()}
+                try:
+                    sample["stats"] = json.loads(get(router + "/stats"))
+                except (OSError, ValueError) as exc:
+                    sample["error"] = type(exc).__name__
+                routing.write(json.dumps(sample) + "\n")
             for stream in (raw_file, structured, routing):
                 stream.flush()
             if final:
