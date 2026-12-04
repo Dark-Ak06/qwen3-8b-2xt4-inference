@@ -75,6 +75,10 @@ All eight H5 screens had zero errors or timeouts. H5.5 and H5.7 each estimated z
 
 The six archives are indexed with their sidecars, commits and actual KV capacities. H6.4 prefix-cache off, H6.7/H6.8 V2 estimator, H6.9 AWQ TP2 and H6.10 eager K2 remain unmeasured. [H6 diagnostic report](experiments/H6_diagnostic_report.md) · [H6 plan](experiments/H6_optimization_plan.md)
 
-## H7 — Prepared for Quality-only runs
+## H7 — FP16 TP2 Quality recovery
 
-H7.1 uses dual data-free W8A8 replicas. H7.2 limits INT8 to the MLP projections. H7.3 adds request-local K2 to the stock FP16 TP2 serving arguments. Additional INT4 is deferred pending compliant provenance and pinned SM75 compatibility. Each H7 candidate requires two fresh-engine runs of at least 222/300 before load screening. [H7 matrix](experiments/H7_optimization_plan.md) · [Kaggle notebook](../notebooks/seventh_gpu_optimization.ipynb)
+H7.1 dual W8A8 reached 218/300 and H7.2 mixed INT8 MLP with FP16 attention reached 220/300 in Quality-only runs. H7.3 stock FP16 TP2 plus n-gram K2 gave **228/300** in both a Quality-only run and the subsequent full run. It scored **+19.85127** against the published baseline, with S1–S4 goodput of **64.75 / 3.20 / 4.00 / 57.50** good/min and zero request errors. The archive contains two-card utilization and engine-level KV, preemption and speculation evidence. [H7 diagnostic report](experiments/H7_diagnostic_report.md) · [H7 matrix](experiments/H7_optimization_plan.md)
+
+## H8 — FP16 TP2 screens
+
+H8 preserves H7.3 and varies one setting per arm. It screens 4,096 and 8,192 batched tokens on S2/S1/S4, draft widths one and three on S3, and two attention and communication options with actual dispatch checks. GPU results are pending. [H8 run order](experiments/H8_optimization_plan.md) · [Kaggle notebook](../notebooks/eighth_gpu_optimization.ipynb)

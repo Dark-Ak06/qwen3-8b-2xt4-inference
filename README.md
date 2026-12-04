@@ -67,7 +67,7 @@ To try the HTTP endpoints manually, start two instances of `tools/mock_backend.p
 
 ## Benchmark runs
 
-Start [the H7 Quality-first notebook](notebooks/seventh_gpu_optimization.ipynb) for dual W8A8, mixed precision and FP16 TP2 n-gram. [H7 matrix](docs/experiments/H7_optimization_plan.md) · [Verified H6 results](docs/experiments/H6_diagnostic_report.md)
+Start [the H8 FP16 TP2 notebook](notebooks/eighth_gpu_optimization.ipynb) to compare batching, n-gram width and T4 kernel options against H7.3. [H8 run order](docs/experiments/H8_optimization_plan.md) · [Verified H7 results](docs/experiments/H7_diagnostic_report.md)
 
 Use [the H5 Kaggle notebook](notebooks/fifth_gpu_optimization.ipynb) for matched H4.7 comparisons, n-gram tuning, adaptive scheduling, and Quality-only or full evaluation. [H4 results](docs/experiments/H4_diagnostic_report.md) · [H5 plan](docs/experiments/H5_optimization_plan.md)
 

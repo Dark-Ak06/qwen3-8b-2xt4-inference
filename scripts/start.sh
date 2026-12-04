@@ -177,7 +177,15 @@ if [[ -n ${W8A8_MODE:-} ]]; then
 fi
 if [[ ${FP16_TP2_BASELINE_ARGS:-0} == 1 ]]; then
     [[ $QUANT == none && $TENSOR_PARALLEL_SIZE == 2 && ${#engine_overrides[@]} == 2 && -n $NGRAM_TOKENS ]] \
-        || fail 'The FP16 TP2 experiment accepts only the n-gram override.'
+        || fail 'The FP16 TP2 experiment requires the pinned checkpoint and n-gram settings.'
+    if [[ -n ${FP16_TP2_BATCHED_TOKENS:-} ]]; then
+        [[ $FP16_TP2_BATCHED_TOKENS =~ ^[1-9][0-9]*$ ]] || fail 'Invalid FP16 TP2 batch budget.'
+        engine_overrides+=(--max-num-batched-tokens "$FP16_TP2_BATCHED_TOKENS")
+    fi
+    if [[ -n ${FP16_TP2_ATTENTION_BACKEND:-} ]]; then
+        [[ $FP16_TP2_ATTENTION_BACKEND == FLEX_ATTENTION ]] || fail 'Invalid experimental FP16 TP2 attention backend.'
+        engine_overrides+=(--attention-backend "$FP16_TP2_ATTENTION_BACKEND")
+    fi
     checkpoint_args+=(--pinned-fp16)
 fi
 run_startup_stage 'checkpoint preparation' "$START_LOG_DIR/checkpoint_path.txt" "$START_LOG_DIR/checkpoint.log" \

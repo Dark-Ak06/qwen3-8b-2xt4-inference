@@ -1,0 +1,1 @@
+{"architecture":"fp16_tp2_ngram","scenarios":["S2","S1","S4"],"ngram_tokens":2,"max_num_batched_tokens":4096}

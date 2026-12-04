@@ -17,14 +17,12 @@ case "$experiment" in
 esac
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
-config_files=(configs/default.env)
 set -a
 source configs/default.env
 if [[ -n ${CONFIG_FILE:-} ]]; then
     [[ $CONFIG_FILE == /* ]] || CONFIG_FILE=./$CONFIG_FILE
     [[ -r $CONFIG_FILE ]] || fail "Config file not found: $CONFIG_FILE"
     source "$CONFIG_FILE"
-    config_files+=("$CONFIG_FILE")
 fi
 read -r -a ports <<< "${PORTS//,/ }"
 [[ ${#ports[@]} -eq 3 ]] || fail 'PORTS must list the router, replica 0, and replica 1 ports.'
@@ -63,14 +61,18 @@ printf '%s\n' "$commit" > "$output_dir/git_commit.txt"
 cp -- "$BASELINE_JSON" "$output_dir/baseline.json"
 (
     umask 077
-    while IFS= read -r key; do
-        if [[ -v $key ]]; then
+    {
+        printf '# Benchmark driver settings.\n'
+        for key in BASELINE_JSON BASE_URL LOADGEN_SCRIPT PYTHON_BIN QUALITY_SCRIPT SCENARIOS SCORE_SCRIPT; do
             printf '%s=%q\n' "$key" "${!key}"
+        done
+        printf 'RUN_QUALITY=%q\n' "$run_quality"
+        if [[ -n ${SERVING_ENV_FILE:-} ]]; then
+            cat -- "$SERVING_ENV_FILE"
+        else
+            printf '# Serving settings are recorded by the managed experiment runner.\n'
         fi
-    done > "$output_dir/active.env" < <({
-        sed -nE 's/^[[:blank:]]*(export[[:blank:]]+)?([a-zA-Z_][a-zA-Z_0-9]*)=.*/\2/p' -- "${config_files[@]}"
-        printf '%s\n' BACKENDS BASE_URL CONFIG_FILE PYTHON_BIN RUN_QUALITY
-    } | sort -u)
+    } > "$output_dir/active.env"
 )
 
 monitor_pid=

@@ -28,9 +28,9 @@ The versioned stack is vLLM **0.34.0**, Torch **2.14.0**, Triton **3.8.0**, Tran
 | `configs/default.env`, `configs/experiments/`, `configs/locks/` | Production defaults, named controlled profiles, archived package pins. Production default AWQ is 16 sequences, 2,048 batched tokens, 8,192 context and 0.90 memory target, with speculation off. |
 | `scripts/start.sh`, `scripts/checkpoint.py` | Start and validate serving, resolve and validate pinned weights. |
 | `scripts/run_all.sh`, `scripts/gpu_monitor.py` | Launch the original evaluators, timestamp scenario windows, record real GPU use and memory. |
-| `scripts/h2_experiment.py`, `scripts/h2_metrics.py` | Shared H2–H6 runner, telemetry, startup verification, cleanup, ZIP and SHA-256 export. |
+| `scripts/h2_experiment.py`, `scripts/h2_metrics.py` | Shared H2–H8 runner, telemetry, startup verification, cleanup, ZIP and SHA-256 export. |
 | `scripts/notebook_venv.py`, `scripts/experiment_history.py` | Verify reusable environments with a virtualenv fallback for missing ensurepip. Recover and merge diagnostics by attempt and scenario. |
-| `notebooks/`, `tests/`, `tools/` | Kaggle stages, Linux CPU suite, mock backend. `seventh_gpu_optimization.ipynb` is the active notebook. |
+| `notebooks/`, `tests/`, `tools/` | Kaggle stages, Linux CPU suite, mock backend. `eighth_gpu_optimization.ipynb` is the active notebook. |
 | `docs/experiments/`, `results/` | Detailed reports and tracked aggregates. Run outputs under `results/` are ignored. |
 
 ## Exact scoring and gates
@@ -57,7 +57,7 @@ $$
 
 ## Reference profiles and limits
 
-H4.7 is the historical leader, H5.7 is a performance-only candidate, H2.1 is the non-speculative INT4 performance control, and stock FP16 TP2 is the Quality anchor and fallback. H6.1 matches H4.0 and isolates removing speculation from H4.7. The H6 archives establish the Quality results and H7 carries the next precision probes.
+H4.7 is the historical leader, H5.7 is a performance-only candidate, H2.1 is the non-speculative INT4 performance control, and stock FP16 TP2 is the Quality anchor and fallback. H6.1 matches H4.0 and isolates removing speculation from H4.7. H7.3 is the matched FP16 TP2 plus n-gram K2 control for H8. [H7 results](experiments/H7_diagnostic_report.md) · [H8 plan](experiments/H8_optimization_plan.md)
 
 S2 has long prompts and high KV occupancy despite active sequences well below the static 32 cap. GPU activity is high and the queue dominates E2E. The archives lack hardware bandwidth counters and cannot isolate decode contention from kernel scheduling. Expanded KV alone and a global cap 10 both had negative effects. Quality instability remains unresolved. T4 lacks native BF16 and FP8, FlashAttention-2's standard path and batch-invariant serving support. Alternative loaders, attention, compressed KV and drafts need pinned capability, allocation, provenance and Quality evidence. [Quality and hardware limits](experiments/H6_quality_and_runtime.md)
 

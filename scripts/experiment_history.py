@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs/experiments/experiment_comparison.csv"
-ATTEMPT = re.compile(r"^(H[2-7]\.\d+-\d{8}T\d{6}Z-[0-9a-f]{8})(?: \(\d+\))?$")
+ATTEMPT = re.compile(r"^(H(?:[2-8]\.\d+|8\.5[ab])-\d{8}T\d{6}Z-[0-9a-f]{8})(?: \(\d+\))?$")
 FIELDS = (
     "experiment", "scenario", "quality_acc", "goodput_per_min", "ttft_p50", "ttft_p95",
     "tpot_p50", "tpot_p95", "e2e_p50", "errors", "timeouts", "gpu0_pct", "gpu1_pct",

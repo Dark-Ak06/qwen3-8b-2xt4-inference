@@ -302,12 +302,21 @@ class H2DiagnosticsTests(unittest.TestCase):
                    "QUALITY_SCRIPT": str(sentinel), "SCORE_SCRIPT": str(sentinel),
                    "BASELINE_JSON": str(baseline), "LOADGEN_SCRIPT": str(loadgen),
                    "RESULTS_DIR": str(root / "results"), "CONFIG_FILE": ""}
+            serving = root / "observed.env"
+            serving.write_text("MAX_MODEL_LEN=40960\nMAX_NUM_BATCHED_TOKENS=4096\n")
+            env["SERVING_ENV_FILE"] = str(serving)
             subprocess.run(["bash", "scripts/run_all.sh", "test"], env=env, cwd=root,
                            check=True, capture_output=True, timeout=15)
             result = root / "results/test"
             self.assertEqual(list(json.loads((result / "run.json").read_text())["records"]), ["S1"])
             self.assertFalse((result / "quality.json").exists())
             self.assertNotIn("SCORE:", (result / "score.log").read_text())
+            active = (result / "active.env").read_text()
+            self.assertIn("SCENARIOS=S1\n", active)
+            self.assertIn("MAX_MODEL_LEN=40960\n", active)
+            self.assertIn("MAX_NUM_BATCHED_TOKENS=4096\n", active)
+            self.assertNotIn("MAX_NUM_SEQS=", active)
+            self.assertNotIn("BACKENDS=", active)
             blocked = subprocess.run(["bash", "scripts/run_all.sh", "full"],
                                      env={**env, "SCENARIOS": "S3,S1,S2,S4"}, cwd=root,
                                      capture_output=True, text=True, timeout=5)
