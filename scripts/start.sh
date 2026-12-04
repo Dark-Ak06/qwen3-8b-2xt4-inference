@@ -172,6 +172,14 @@ checkpoint_args=("$QUANT")
 if [[ -n $MODEL_DIR ]]; then
     checkpoint_args+=("$MODEL_DIR")
 fi
+if [[ -n ${W8A8_MODE:-} ]]; then
+    checkpoint_args+=(--w8a8-mode "$W8A8_MODE")
+fi
+if [[ ${FP16_TP2_BASELINE_ARGS:-0} == 1 ]]; then
+    [[ $QUANT == none && $TENSOR_PARALLEL_SIZE == 2 && ${#engine_overrides[@]} == 2 && -n $NGRAM_TOKENS ]] \
+        || fail 'The FP16 TP2 experiment accepts only the n-gram override.'
+    checkpoint_args+=(--pinned-fp16)
+fi
 run_startup_stage 'checkpoint preparation' "$START_LOG_DIR/checkpoint_path.txt" "$START_LOG_DIR/checkpoint.log" \
     "$python" scripts/checkpoint.py "${checkpoint_args[@]}"
 IFS= read -r MODEL_DIR < "$START_LOG_DIR/checkpoint_path.txt" || fail 'Checkpoint path unavailable.'
@@ -180,17 +188,21 @@ export MODEL_DIR
 for ((id = 0; id < REPLICA_COUNT; id++)); do
     log="$START_LOG_DIR/replica_$id.log"
     replica_logs+=("$log")
-    args=(--host 127.0.0.1 --port "${service_ports[id]}" --served-model-name qwen3-8b
-        --dtype half --tensor-parallel-size "$TENSOR_PARALLEL_SIZE" --max-num-seqs "$MAX_NUM_SEQS"
-        --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-model-len "$MAX_MODEL_LEN"
-        --gpu-memory-utilization "$GPU_MEM_UTIL" --cpu-offload-gb "$CPU_OFFLOAD_GB"
-        --attention-backend "$ATTENTION_BACKEND" --enable-chunked-prefill
-        "$prefix_flag" "${quant_args[@]}" "${engine_overrides[@]}")
+    args=(--port "${service_ports[id]}" --served-model-name qwen3-8b
+        --dtype half --tensor-parallel-size "$TENSOR_PARALLEL_SIZE")
+    if [[ ${FP16_TP2_BASELINE_ARGS:-0} != 1 ]]; then
+        args+=(--host 127.0.0.1 --max-num-seqs "$MAX_NUM_SEQS"
+            --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS" --max-model-len "$MAX_MODEL_LEN"
+            --gpu-memory-utilization "$GPU_MEM_UTIL" --cpu-offload-gb "$CPU_OFFLOAD_GB"
+            --attention-backend "$ATTENTION_BACKEND" --enable-chunked-prefill
+            "$prefix_flag" "${quant_args[@]}")
+        if [[ -n ${ROUTER_EVENT_LOG:-} ]]; then
+            args+=(--enable-request-id-headers)
+        fi
+    fi
+    args+=("${engine_overrides[@]}")
     if ((eagle_enabled[id])); then
         args+=("${speculative_args[@]}")
-    fi
-    if [[ -n ${ROUTER_EVENT_LOG:-} ]]; then
-        args+=(--enable-request-id-headers)
     fi
     devices=${gpu_devices[id]}
     if ((TENSOR_PARALLEL_SIZE == 2)); then

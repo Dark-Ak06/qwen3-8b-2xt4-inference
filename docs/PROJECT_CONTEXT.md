@@ -15,7 +15,7 @@ This repository builds an OpenAI-compatible Qwen3-8B inference stack for a two-T
 |---|---|---|
 | Public FP16 TP2 control | `Qwen/Qwen3-8B` at `b968826d9c46dd6066d109eabc6255188de91218` | Stock organizer launcher, half activations, TP2. H1 measured on T4. |
 | Default and historical INT4 runs | `Qwen/Qwen3-8B-AWQ` at `4da05a8edb55c6046cce958586c33b61da07bb79` | INT4 G128 AWQ, Marlin, FP16, `TRITON_ATTN`, measured on T4. |
-| H6.6 GPTQ W4A16 | `jy395/Qwen3-8B-gptq-w4a16-c1` at `27631508be0beaa85aeb83af4f45e407cfc7e701` | Apache-2.0 public artifact, WikiText-2 calibration documented by publisher, symmetric G128 compressed-tensors. Metadata and tokenizer/template checked. T4 execution and Quality pending. |
+| H6.6 GPTQ W4A16 | `jy395/Qwen3-8B-gptq-w4a16-c1` at `27631508be0beaa85aeb83af4f45e407cfc7e701` | Apache-2.0 public artifact, WikiText-2 calibration documented by publisher, symmetric G128 compressed-tensors. Metadata and tokenizer/template checked. H6.6 used Marlin on both T4s and scored 212/300. |
 
 The versioned stack is vLLM **0.34.0**, Torch **2.14.0**, Triton **3.8.0**, Transformers **5.22.2**, and compressed-tensors **0.17.0** in verified H4.7/H5 package freezes. Launcher dependencies include aiohttp and uvloop, Hugging Face Hub for public checkpoint resolution, and pyarrow for original evaluator data. The bootstrap adds wrapt where the Kaggle environment needs it. The complete 201 archived version pins live in [the H4.7 constraints](../configs/locks/h4.7.txt). They constrain package installs, while wheel hashes, the Kaggle image and the organizer load generator's resolved base tokenizer revision remain outside the lock. [Frozen H4.7 launch](experiments/H4.7_reference.json) · [Version and backend evidence](experiments/H6_quality_and_runtime.md)
 
@@ -30,7 +30,7 @@ The versioned stack is vLLM **0.34.0**, Torch **2.14.0**, Triton **3.8.0**, Tran
 | `scripts/run_all.sh`, `scripts/gpu_monitor.py` | Launch the original evaluators, timestamp scenario windows, record real GPU use and memory. |
 | `scripts/h2_experiment.py`, `scripts/h2_metrics.py` | Shared H2–H6 runner, telemetry, startup verification, cleanup, ZIP and SHA-256 export. |
 | `scripts/notebook_venv.py`, `scripts/experiment_history.py` | Verify reusable environments with a virtualenv fallback for missing ensurepip. Recover and merge diagnostics by attempt and scenario. |
-| `notebooks/`, `tests/`, `tools/` | Kaggle stages, Linux CPU suite, mock backend. `sixth_gpu_optimization.ipynb` is the active notebook. |
+| `notebooks/`, `tests/`, `tools/` | Kaggle stages, Linux CPU suite, mock backend. `seventh_gpu_optimization.ipynb` is the active notebook. |
 | `docs/experiments/`, `results/` | Detailed reports and tracked aggregates. Run outputs under `results/` are ignored. |
 
 ## Exact scoring and gates
@@ -57,7 +57,7 @@ $$
 
 ## Reference profiles and limits
 
-H4.7 is the historical leader, H5.7 is a performance-only candidate, H2.1 is the non-speculative INT4 performance control, and stock FP16 TP2 is the Quality anchor and fallback. H6.1 matches H4.0 and isolates removing speculation from H4.7. H6 profiles are prepared probes. Read the current state before choosing one.
+H4.7 is the historical leader, H5.7 is a performance-only candidate, H2.1 is the non-speculative INT4 performance control, and stock FP16 TP2 is the Quality anchor and fallback. H6.1 matches H4.0 and isolates removing speculation from H4.7. The H6 archives establish the Quality results and H7 carries the next precision probes.
 
 S2 has long prompts and high KV occupancy despite active sequences well below the static 32 cap. GPU activity is high and the queue dominates E2E. The archives lack hardware bandwidth counters and cannot isolate decode contention from kernel scheduling. Expanded KV alone and a global cap 10 both had negative effects. Quality instability remains unresolved. T4 lacks native BF16 and FP8, FlashAttention-2's standard path and batch-invariant serving support. Alternative loaders, attention, compressed KV and drafts need pinned capability, allocation, provenance and Quality evidence. [Quality and hardware limits](experiments/H6_quality_and_runtime.md)
 

@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "docs/experiments/experiment_comparison.csv"
-ATTEMPT = re.compile(r"^(H[2-6]\.\d+-\d{8}T\d{6}Z-[0-9a-f]{8})(?: \(\d+\))?$")
+ATTEMPT = re.compile(r"^(H[2-7]\.\d+-\d{8}T\d{6}Z-[0-9a-f]{8})(?: \(\d+\))?$")
 FIELDS = (
     "experiment", "scenario", "quality_acc", "goodput_per_min", "ttft_p50", "ttft_p95",
     "tpot_p50", "tpot_p95", "e2e_p50", "errors", "timeouts", "gpu0_pct", "gpu1_pct",
@@ -117,11 +117,11 @@ def update_history(output, sources, reference=REFERENCE):
 
 
 def quality_passes(rows, experiment, commit):
-    return sum(row["experiment"] == experiment and row["commit"] == commit
-               and row["mode"] == "quality-only"
-               and row["status"] == "complete" and row["scenario"] == "Quality"
-               and row["quality_n"] == "300" and int(row["quality_correct"] or 0) >= 222
-               for row in rows)
+    return len({row["attempt"] for row in rows if row["attempt"]
+                and row["experiment"] == experiment and row["commit"] == commit
+                and row["mode"] == "quality-only"
+                and row["status"] == "complete" and row["scenario"] == "Quality"
+                and row["quality_n"] == "300" and int(row["quality_correct"] or 0) >= 222})
 
 
 def main():

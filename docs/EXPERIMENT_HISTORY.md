@@ -63,6 +63,18 @@ H4.7 full archive `H4.7-20261203T061815Z-1485867e.zip` had zero errors/timeouts/
 
 All eight H5 screens had zero errors or timeouts. H5.5 and H5.7 each estimated zero output for 55/64 S2 requests after an inflated prompt estimate hit 8,192. Actual prompt lengths were within 5,000 and all budgets were met. H5.7 S2 spilled 54/64 past the soft gate. Adaptive decisions did not intervene during its Quality run. The two latest Quality archives are `H4.7-20261203T093521Z-b5a43e36.zip` and `H5.7-20261203T094057Z-a8090385.zip`. They ran on the same pair as each other, while the historical H4.7 archive ran on another pair and commit. Differences in archived answer tails establish instability, without isolating quantization, graph execution, speculative verification or batch effects. [Ten H5 archives, exact SLA misses, and Quality analysis](experiments/H5_diagnostic_report.md)
 
-## H6 — Implemented and CPU-verified
+## H6 — Quality-only precision and execution controls
 
-No H6 GPU archive is present. H6.1 removes n-gram from H4.7, matching the H4.0 engine. H6.2 uses eager on H6.1, H6.3 disables CUDA Graphs while retaining compilation, and H6.4 disables prefix caching. H6.5 invokes unchanged organizer FP16 TP2. H6.6 substitutes pinned compressed-tensors GPTQ W4A16 for AWQ on the H6.1 stack. H6.7 and H6.8 add only the opt-in V2 estimator to H5.7 and H5.5 respectively. H6.9 uses one AWQ TP2 engine with no speculation, and H6.10 adds eager to H4.7. No H6 profile has a measured score or Quality result. [Exact profile files](../configs/experiments/) · [H6 plan](experiments/H6_optimization_plan.md) · [Next actions](ROADMAP.md)
+| Profile | Public Quality | Disposition |
+|---|---:|---|
+| H4.7 / H6.1 | 218/300 each | Same-pair K2 and no-spec AWQ tied in aggregate. Retain as controls. |
+| H6.5 | 227/300 | Stock FP16 TP2 reproduced the historical Quality anchor. |
+| H6.6 | 212/300 | Pinned GPTQ W4A16 ran on Marlin on both T4s and missed Quality. |
+| H6.3 | 216/300 | Graphs disabled and compilation retained. The completed run used the fixed parser and fell below the public gate. |
+| H6.2 | 218/300 | Eager on the same second pair and commit as H6.3. Below the project screening threshold. |
+
+The six archives are indexed with their sidecars, commits and actual KV capacities. H6.4 prefix-cache off, H6.7/H6.8 V2 estimator, H6.9 AWQ TP2 and H6.10 eager K2 remain unmeasured. [H6 diagnostic report](experiments/H6_diagnostic_report.md) · [H6 plan](experiments/H6_optimization_plan.md)
+
+## H7 — Prepared for Quality-only runs
+
+H7.1 uses dual data-free W8A8 replicas. H7.2 limits INT8 to the MLP projections. H7.3 adds request-local K2 to the stock FP16 TP2 serving arguments. Additional INT4 is deferred pending compliant provenance and pinned SM75 compatibility. Each H7 candidate requires two fresh-engine runs of at least 222/300 before load screening. [H7 matrix](experiments/H7_optimization_plan.md) · [Kaggle notebook](../notebooks/seventh_gpu_optimization.ipynb)

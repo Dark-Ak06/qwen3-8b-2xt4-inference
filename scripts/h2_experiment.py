@@ -20,8 +20,8 @@ import time
 from uuid import uuid4
 import zipfile
 
-from scripts.checkpoint import PUBLIC_CHECKPOINTS
-from scripts.experiment_history import update_history
+from scripts.checkpoint import FP16_REPO, FP16_REVISION, PUBLIC_CHECKPOINTS, W8A8_MODES
+from scripts.experiment_history import quality_passes, source_rows, update_history
 from scripts.h2_metrics import capture, get, selected_gauges, speculative_by_scenario
 from scripts.notebook_venv import ensure_venv
 
@@ -44,10 +44,12 @@ EXPERIMENT_ENV = {
     "disable_cudagraphs": "DISABLE_CUDAGRAPHS",
     "tensor_parallel_size": "TENSOR_PARALLEL_SIZE",
     "quantization": "QUANT",
+    "w8a8_mode": "W8A8_MODE",
 }
 PORTS = (8000, 8001, 8002)
 ROUTER = "http://127.0.0.1:8000"
 BACKENDS = tuple(f"http://127.0.0.1:{port}" for port in PORTS[1:])
+INT8_KERNEL = "Selected CutlassInt8ScaledMMLinearKernel for CompressedTensorsW8A8Int8"
 REPR_STRING = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
 LAUNCH_ARG_TOKEN = re.compile(
     rf"{REPR_STRING}|<(?:[A-Za-z_]\w*\.)+(?P<member>[A-Za-z_]\w*):\s*"
@@ -82,6 +84,10 @@ def config_for(name):
         if config.keys() != {"architecture", "scenarios"}:
             raise ValueError("Organizer FP16 TP2 must use the original launch arguments.")
         return config
+    if config.get("architecture") == "fp16_tp2_ngram":
+        if config.keys() != {"architecture", "scenarios", "ngram_tokens"} or config["ngram_tokens"] != 2:
+            raise ValueError("FP16 TP2 uses the organizer settings plus n-gram K2.")
+        return config
     seq, batch = config["max_num_seqs"], config["max_num_batched_tokens"]
     if type(seq) is not int or type(batch) is not int or not 0 < seq <= batch <= 8192:
         raise ValueError(f"Invalid scheduler limits in {name}")
@@ -101,6 +107,9 @@ def config_for(name):
         raise ValueError(f"Expected a pinned public checkpoint in {name}")
     if type(tp := config.get("tensor_parallel_size", 1)) is not int or tp not in (1, 2):
         raise ValueError(f"Unsupported tensor-parallel configuration in {name}")
+    if "w8a8_mode" in config and (config["w8a8_mode"] not in W8A8_MODES
+                                  or config.get("quantization") != "compressed-tensors" or tp != 1):
+        raise ValueError("H7 W8A8 requires compressed-tensors and independent replicas.")
     if tp == 2 and (config.get("router_adaptive") or config.get("router_policy", "requests") != "requests"
                     or "ngram_tokens" in config or "router_estimator" in config):
         raise ValueError("The direct TP2 comparison has no router or speculative decoding.")
@@ -216,8 +225,8 @@ def drained(backends=BACKENDS, router=ROUTER):
 
 def profiled_launch(launch, config):
     profiles = []
-    original = config.get("architecture") == "organizer_fp16_tp2"
-    tp = 2 if original else config.get("tensor_parallel_size", 1)
+    baseline_limits = config.get("architecture") in ("organizer_fp16_tp2", "fp16_tp2_ngram")
+    tp = 2 if baseline_limits else config.get("tensor_parallel_size", 1)
     for index in range(1 if tp == 2 else 2):
         log = (launch / f"replica_{index}.log").read_text(encoding="utf-8")
         line = next((line for line in log.splitlines() if "non-default args: " in line), None)
@@ -232,11 +241,14 @@ def profiled_launch(launch, config):
         args = ast.literal_eval(normalized)
         if tp == 2 and (args.get("tensor_parallel_size") != 2 or args.get("dtype") != "half"):
             raise RuntimeError("Expected half-precision TP2 on both cards.")
-        if not original and any(args.get(key) != config[key] for key in ("max_num_seqs", "max_num_batched_tokens")):
+        if not baseline_limits and any(args.get(key) != config[key] for key in ("max_num_seqs", "max_num_batched_tokens")):
             raise RuntimeError(f"Replica {index} scheduler limits differ from the experiment.")
         if "quantization" in config and args.get("quantization") != config["quantization"]:
             raise RuntimeError(f"Replica {index} quantization differs from the experiment.")
-        if config.get("quantization") == "compressed-tensors" and "Using MarlinLinearKernel for CompressedTensorsWNA16" not in log:
+        if config.get("w8a8_mode"):
+            if INT8_KERNEL not in log or args.get("attention_backend") != "TRITON_ATTN":
+                raise RuntimeError(f"Replica {index} did not select CUTLASS INT8 and TRITON_ATTN.")
+        elif config.get("quantization") == "compressed-tensors" and "Using MarlinLinearKernel for CompressedTensorsWNA16" not in log:
             raise RuntimeError(f"Replica {index} did not select the expected Marlin W4A16 kernel.")
         if config.get("enforce_eager") and args.get("enforce_eager") is not True:
             raise RuntimeError(f"Replica {index} did not apply eager execution.")
@@ -259,11 +271,11 @@ def profiled_launch(launch, config):
             if any(proposed.get(key) != value for key, value in expected.items()):
                 raise RuntimeError(f"Replica {index} did not apply the requested n-gram configuration.")
         tokens = int(capacity[1].replace(",", ""))
-        if not original and tokens < args["max_model_len"]:
+        if not baseline_limits and tokens < args["max_model_len"]:
             raise RuntimeError(f"Replica {index} has insufficient KV capacity for the configured context.")
         profiles.append({"replica": index, "args": args, "kv_capacity_tokens": tokens,
-                         "kernel_lines": [line for line in log.splitlines() if "Using " in line
-                                          and ("backend" in line or "Kernel" in line)]})
+                         "kernel_lines": [line for line in log.splitlines() if INT8_KERNEL in line
+                                          or ("Using " in line and ("backend" in line or "Kernel" in line))]})
     return profiles
 
 
@@ -354,11 +366,19 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
                reference_dependencies=False, cold_compile=False, history=None):
     config = config_for(name)
     original_fp16 = config.get("architecture") == "organizer_fp16_tp2"
-    direct = original_fp16 or config.get("tensor_parallel_size") == 2
+    fp16_ngram = config.get("architecture") == "fp16_tp2_ngram"
+    baseline_limits = original_fp16 or fp16_ngram
+    direct = baseline_limits or config.get("tensor_parallel_size") == 2
     engine_urls = (ROUTER,) if direct else BACKENDS
     router_url = None if direct else ROUTER
     if scenario is not None and scenario not in config["scenarios"]:
         raise ValueError(f"{name} does not cover {scenario}")
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if name.startswith("H7.") and not quality_only:
+        if history is None or not history.is_file() or quality_passes(source_rows(history), name, commit) < 2:
+            raise ValueError("H7 requires two complete Quality-only runs of at least 222/300 on this profile and commit.")
+        if not full and scenario is None:
+            raise ValueError("Select one scenario or full validation for H7.")
     scenarios = [] if quality_only else [FULL] if full else [scenario] if scenario else config["scenarios"]
     mode = "quality-only" if quality_only else "full" if full else "screening"
     output.mkdir(parents=True)
@@ -372,7 +392,6 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
     quality_summary = None
     try:
         write_json(output / "organizer_sha256.json", verify_organizers())
-        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         (output / "git_commit.txt").write_text(commit + "\n", encoding="ascii")
         initial = gpu_state()
         write_json(output / "environment.json", {"python": sys.version, "gpus": initial,
@@ -383,12 +402,14 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
             raise RuntimeError("Select two Tesla T4 GPUs with the CUDA 13 compatible driver.")
         if not ports_free() or not gpu_idle():
             raise RuntimeError("Service ports and both GPUs must be idle before starting.")
-        minimum_space = 22 if original_fp16 else 15
+        minimum_space = 22 if baseline_limits else 15
         if disk_usage(scratch).free < minimum_space * 1024**3:
             raise RuntimeError(f"The scratch volume needs at least {minimum_space} GiB free for weights and packages.")
         requested = {"experiment": name, **config, "mode": mode, "selected_scenarios": scenarios,
                      "cold_compile": cold_compile}
-        if not original_fp16:
+        if fp16_ngram or config.get("w8a8_mode"):
+            requested.update(model_repository=FP16_REPO, model_revision=FP16_REVISION)
+        elif not original_fp16:
             checkpoint_repo, checkpoint_rev = PUBLIC_CHECKPOINTS[config.get("quantization", "awq")]
             requested.update(model_repository=checkpoint_repo, model_revision=checkpoint_rev)
         if reference_dependencies:
@@ -397,7 +418,8 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
         keys = set(re.findall(r"(?m)^([A-Z_][A-Z_0-9]*)=", (ROOT / "configs/default.env").read_text()))
         env = {key: value for key, value in os.environ.items()
                if key not in keys | {"CONFIG_FILE", "PYTHON_BIN", "PYTHONPATH", "PYTHONHOME", "BASE_URL",
-                                     "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY", "PIP_CONSTRAINT"}
+                                     "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY", "PIP_CONSTRAINT",
+                                     "W8A8_MODE", "FP16_TP2_BASELINE_ARGS"}
                and not key.startswith("ROUTER_")}
         env.update(HF_HOME=str(scratch / "hf-cache"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
                    PIP_CACHE_DIR=str(scratch / "pip-cache"), XDG_CACHE_HOME=str(scratch / "cache"),
@@ -413,10 +435,12 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
         env.update(PATH=str(python.parent) + os.pathsep + env["PATH"], PYTHON_BIN=str(python),
                    START_FOREGROUND="1", START_LOG_DIR=str(launch), ROUTER_EVENT_LOG=str(launch / "router_events.jsonl"),
                    GPU_DEVICES=",".join(row[1] for row in initial), WHEELS_DIR="")
-        if not original_fp16:
+        if not baseline_limits:
             env.update(MAX_NUM_SEQS=str(config["max_num_seqs"]), MAX_NUM_BATCHED_TOKENS=str(config["max_num_batched_tokens"]))
         if direct:
             env.update(REPLICA_COUNT="1")
+        if fp16_ngram:
+            env.update(QUANT="none", TENSOR_PARALLEL_SIZE="2", FP16_TP2_BASELINE_ARGS="1")
         if config.get("disable_prefix_caching"):
             env["ENABLE_PREFIX_CACHING"] = "false"
         env.update({variable: str(config[field]) for field, variable in EXPERIMENT_ENV.items() if field in config})
@@ -448,7 +472,7 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
                                           "router_policy": policy, "router_adaptive": adaptive,
                                           "router_estimator": estimator if router_url else None,
                                           "profiles": profiled_launch(launch, config)})
-        require_sampled_headroom = "gpu_mem_util" in config or name.startswith(("H4.", "H5.", "H6."))
+        require_sampled_headroom = "gpu_mem_util" in config or name.startswith(("H4.", "H5.", "H6.", "H7."))
         minimum_mib = 768 if require_sampled_headroom else 512
         check_headroom(ready, minimum_mib)
         run_logged([python, "-m", "pip", "freeze"], output / "installed_packages.log", env, 30)
@@ -533,7 +557,7 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[23456].*.json")))
+    parser.add_argument("experiment", choices=sorted(path.stem for path in (ROOT / "configs/experiments").glob("H[234567].*.json")))
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--scenario", choices=SCENARIOS)
     selection.add_argument("--full", action="store_true")

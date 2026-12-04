@@ -61,11 +61,13 @@ python -m pip install 'aiohttp>=3.9' uvloop
 python -m unittest discover -s tests -v
 ```
 
+Install CPU Torch, safetensors and NumPy to include the H7 checkpoint serialization test.
+
 To try the HTTP endpoints manually, start two instances of `tools/mock_backend.py` with `--port 8001 --id 0` and `--port 8002 --id 1`, then run `python server/router.py`. Set `stream_options.include_usage` to `true` to request the final usage chunk.
 
 ## Benchmark runs
 
-Start [the H6 Quality-first notebook](notebooks/sixth_gpu_optimization.ipynb) for AWQ reproducibility, pinned GPTQ and FP16 TP2 controls, and recovery of earlier experiment history. [H5 diagnostics](docs/experiments/H5_diagnostic_report.md) · [H6 plan](docs/experiments/H6_optimization_plan.md)
+Start [the H7 Quality-first notebook](notebooks/seventh_gpu_optimization.ipynb) for dual W8A8, mixed precision and FP16 TP2 n-gram. [H7 matrix](docs/experiments/H7_optimization_plan.md) · [Verified H6 results](docs/experiments/H6_diagnostic_report.md)
 
 Use [the H5 Kaggle notebook](notebooks/fifth_gpu_optimization.ipynb) for matched H4.7 comparisons, n-gram tuning, adaptive scheduling, and Quality-only or full evaluation. [H4 results](docs/experiments/H4_diagnostic_report.md) · [H5 plan](docs/experiments/H5_optimization_plan.md)
 
