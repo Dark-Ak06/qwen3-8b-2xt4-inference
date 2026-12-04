@@ -108,18 +108,59 @@ class H2DiagnosticsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "group-128 INT4"):
                 check_checkpoint(path, "compressed-tensors")
 
-    def test_h6_profiles_accept_pinned_graph_log_and_direct_fp16(self):
+    def test_h63_parses_nested_enums_and_checks_effective_compilation(self):
+        config = config_for("H6.3")
+        model = "weights/<DynamicShapesType.BACKED: 'backed'>"
+        log = (
+            f"non-default args: {{'model': {model!r}, 'max_num_seqs': 32, 'max_num_batched_tokens': 2048, "
+            "'max_model_len': 8192, 'gpu_memory_utilization': 0.9, "
+            "'compilation_config': {'cudagraph_mode': <CUDAGraphMode.NONE: 0>, "
+            "'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>}}}\n"
+            "compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, "
+            "'cudagraph_mode': <CUDAGraphMode.NONE: 0>}\nGPU KV cache size: 44,032 tokens\n"
+        )
         with TemporaryDirectory() as temp:
             path = Path(temp)
             for index in range(2):
-                (path / f"replica_{index}.log").write_text(
-                    "non-default args: {'max_num_seqs': 32, 'max_num_batched_tokens': 2048, "
-                    "'max_model_len': 8192, 'gpu_memory_utilization': 0.9, "
-                    "'compilation_config': {'cudagraph_mode': <CUDAGraphMode.NONE: 0>}}\n"
-                    "compilation_config={'mode': <CompilationMode.VLLM_COMPILE: 3>, "
-                    "'cudagraph_mode': <CUDAGraphMode.NONE: 0>}\nGPU KV cache size: 44,032 tokens\n"
-                )
-            self.assertEqual(len(profiled_launch(path, config_for("H6.3"))), 2)
+                (path / f"replica_{index}.log").write_text(log, encoding="utf-8")
+            profiles = profiled_launch(path, config)
+            self.assertEqual(len(profiles), 2)
+            for profile in profiles:
+                args = profile["args"]
+                self.assertEqual(args["model"], model)
+                self.assertEqual(args["compilation_config"], {
+                    "cudagraph_mode": "NONE", "dynamic_shapes_config": {"type": "BACKED"},
+                })
+            replica = path / "replica_1.log"
+            self.assertEqual(replica.read_text(encoding="utf-8"), log)
+            replica.write_text(log.replace("<CompilationMode.VLLM_COMPILE: 3>", "<CompilationMode.NONE: 0>"),
+                               encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Replica 1.*retaining compilation"):
+                profiled_launch(path, config)
+
+    def test_h62_parses_nested_enums_and_requires_eager(self):
+        config = config_for("H6.2")
+        log = (
+            "non-default args: {'max_num_seqs': 32, 'max_num_batched_tokens': 2048, "
+            "'max_model_len': 8192, 'gpu_memory_utilization': 0.9, 'enforce_eager': True, "
+            "'compilation_config': {'mode': <CompilationMode.NONE: 0>, "
+            "'dynamic_shapes_config': {'type': <DynamicShapesType.BACKED: 'backed'>}}}\n"
+            "GPU KV cache size: 44,032 tokens\n"
+        )
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
+            for index in range(2):
+                (path / f"replica_{index}.log").write_text(log, encoding="utf-8")
+            profiles = profiled_launch(path, config)
+            self.assertEqual([profile["args"]["enforce_eager"] for profile in profiles], [True, True])
+            replica = path / "replica_1.log"
+            replica.write_text(log.replace("'enforce_eager': True", "'enforce_eager': False"), encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "Replica 1.*eager execution"):
+                profiled_launch(path, config)
+
+    def test_h65_accepts_direct_fp16(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp)
             (path / "replica_0.log").write_text(
                 "non-default args: {'tensor_parallel_size': 2, 'dtype': 'half'}\n"
                 "GPU KV cache size: 65,536 tokens\n"

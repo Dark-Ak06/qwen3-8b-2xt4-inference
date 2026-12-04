@@ -48,6 +48,11 @@ EXPERIMENT_ENV = {
 PORTS = (8000, 8001, 8002)
 ROUTER = "http://127.0.0.1:8000"
 BACKENDS = tuple(f"http://127.0.0.1:{port}" for port in PORTS[1:])
+REPR_STRING = r"""(?:'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*")"""
+LAUNCH_ARG_TOKEN = re.compile(
+    rf"{REPR_STRING}|<(?:[A-Za-z_]\w*\.)+(?P<member>[A-Za-z_]\w*):\s*"
+    rf"(?:{REPR_STRING}|-?\d+|None|True|False)>"
+)
 SECRET = re.compile(rb"(?i)(?:github_pat_[\w]{30,}|gh[pousr]_[\w]{30,}|hf_[\w]{30,}|"
                     rb"sk-[\w-]{30,}|KGAT_[\w-]{24,}|(?:AKIA|ASIA)[A-Z0-9]{16}|"
                     rb"https?://[^\s/]+:[^\s/@]+@|"
@@ -220,8 +225,11 @@ def profiled_launch(launch, config):
         if line is None or capacity is None:
             raise RuntimeError(f"Replica {index} did not log its launch settings and capacity.")
         recorded = line.split("non-default args: ", 1)[1]
-        recorded = re.sub(r"('cudagraph_mode'\s*:\s*)<CUDAGraphMode\.([A-Z_]+):\s*[^>]+>", r"\1'\2'", recorded)
-        args = ast.literal_eval(recorded)
+        # Quote enum member names at any depth, leaving existing string literals intact.
+        normalized = LAUNCH_ARG_TOKEN.sub(
+            lambda match: repr(match["member"]) if match["member"] is not None else match[0], recorded
+        )
+        args = ast.literal_eval(normalized)
         if tp == 2 and (args.get("tensor_parallel_size") != 2 or args.get("dtype") != "half"):
             raise RuntimeError("Expected half-precision TP2 on both cards.")
         if not original and any(args.get(key) != config[key] for key in ("max_num_seqs", "max_num_batched_tokens")):
