@@ -1,6 +1,8 @@
 # Current state
 
-**Evidence snapshot, 2026-12-05.** H7.3 remains the FP16 TP2 control. Four H8-phase screens are indexed. In matched S2, H7.3 achieved 3.50 good/min versus 3.20 for H8.1 and 3.30 for H8.2. The two reported startup timeouts have no available diagnostic ZIPs. Use the latest checkout for the startup fixes and phase logs. [H8 startup and screening evidence](experiments/H8_startup_diagnostics.md)
+**Deadline update, 2026-12-05.** H7.3 full repeated at +19.7 with Quality 227/300. H8.5a FlexAttention produced 1.40/min on S2. H8.5b successfully initialized FlashInfer PCIe IPC and produced 3.80/min on S3. H8.6 is an unmeasured 1,024-token batch-budget probe on the FP16 control. [Deadline run](ROADMAP.md#december-5-deadline-run)
+
+**Earlier evidence, 2026-12-05.** H7.3 remains the FP16 TP2 control. Four H8-phase screens are indexed. In matched S2, H7.3 achieved 3.50 good/min versus 3.20 for H8.1 and 3.30 for H8.2. The two reported startup timeouts have no available diagnostic ZIPs. Use the latest checkout for the startup fixes and phase logs. [H8 startup and screening evidence](experiments/H8_startup_diagnostics.md)
 
 **H7.3 recovered Quality and needs a performance margin.** It scored **+19.85127** against the published baseline with **228/300 Quality** in the full run. S1–S4 goodput was **64.75 / 3.20 / 4.00 / 57.50** good/min. H7.1 and H7.2 scored 218/300 and 220/300 in Quality-only runs. [Verified H7 results](experiments/H7_diagnostic_report.md)
 

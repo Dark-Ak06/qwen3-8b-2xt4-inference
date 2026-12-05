@@ -2,9 +2,15 @@
 
 H7.3 restored public Quality to 228/300 and scored +19.85127 in the full run against the published baseline. Use the December 5 deadline to prioritize measured FP16 TP2 performance gains while confirming the Quality margin of the finalist. [Status and blockers](CURRENT_STATE.md) · [Completed attempts](EXPERIMENT_HISTORY.md)
 
-## Next Kaggle session
+## December 5 deadline run
 
-Import [eighth_gpu_optimization.ipynb](../notebooks/eighth_gpu_optimization.ipynb) on **GPU T4 ×2** with Internet enabled. Keep the same physical pair for matched screens and start with the notebook's H8.1 S2 selection.
+Start with **H8.6 on S2**. It keeps H7.3 FP16 TP2 and two speculative tokens and sets the batch budget to 1,024. Larger budgets already lost to the matched 2,048-token control. Smaller prefill chunks may let active decodes finish sooner, but can delay the first token. Compare total E2E latency and good requests on the same pair. The notebook defaults to this screen.
+
+The December 5 full H7.3 scored +19.7 with 227/300 and 32 good S2 requests. At its other measured goodputs and zero errors, 33 good S2 requests would give +20.61, 38 would give +24.94 and 39 would give +25.76. Advance a promising screen to Quality-only, then full at 222/300 or better. For a small improvement, check S1 before committing the time for full validation.
+
+## Original H8 screening order
+
+Import [eighth_gpu_optimization.ipynb](../notebooks/eighth_gpu_optimization.ipynb) on **GPU T4 ×2** with Internet enabled. Keep the same physical pair for matched screens for paired comparisons. The initial H8 matrix was run in the order below.
 
 1. S2 runs **H8.1 → H7.3 → H8.2**.
 2. S1 runs **H7.3 → H8.1 → H8.2**.

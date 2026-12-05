@@ -103,7 +103,7 @@ def config_for(name):
                 or config["ngram_tokens"] not in (1, 2, 3)
                 or len(overrides) + (config["ngram_tokens"] != 2) != 1):
             raise ValueError("FP16 TP2 requires the organizer settings and at most one H8 override to the K2 control.")
-        allowed = {"max_num_batched_tokens": (4096, 8192), "attention_backend": ("FLEX_ATTENTION",),
+        allowed = {"max_num_batched_tokens": (1024, 4096, 8192), "attention_backend": ("FLEX_ATTENTION",),
                    "flashinfer_pcie_ipc": (1,)}
         if any(config[key] not in allowed[key] for key in overrides):
             raise ValueError("Invalid FP16 TP2 experiment override.")

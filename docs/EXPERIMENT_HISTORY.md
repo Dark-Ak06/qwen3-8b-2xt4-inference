@@ -82,3 +82,9 @@ H7.1 dual W8A8 reached 218/300 and H7.2 mixed INT8 MLP with FP16 attention reach
 ## H8 — FP16 TP2 screens
 
 H8 preserves H7.3 and varies one setting per arm. It screens 4,096 and 8,192 batched tokens on S2/S1/S4, draft widths one and three on S3, and two attention and communication options with actual dispatch checks. GPU results are pending. [H8 run order](experiments/H8_optimization_plan.md) · [Kaggle notebook](../notebooks/eighth_gpu_optimization.ipynb)
+
+## December 5 FP16 follow-up
+
+- H7.3 full attempt H7.3-20261205T093608Z-c685c2ea scored +19.7 against the published baseline, with Quality 227/300 and goodput 64.50 / 3.20 / 4.00 / 57.50. In S2 the 33rd and 39th fastest completions took 208.21 s and 231.40 s against the 207 s cutoff.
+- H8.5a-20261205T115912Z-7fd952b4 ran FlexAttention and achieved 14 good S2 requests out of 64 (1.40/min). H8.5b-20261205T125124Z-1c9807dc initialized FlashInfer PCIe IPC on two SM75 GPUs and achieved 19 good S3 requests (3.80/min). Both screens ran on the same pair at afd75a3. The December 5 H7.3 full used a different pair. Neither kernel screen provides a new full score.
+- H8.6 tests a 1,024-token budget with the H7.3 weights, TP and speculation settings. Its performance and Quality await measurement.

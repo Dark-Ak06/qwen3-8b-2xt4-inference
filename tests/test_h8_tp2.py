@@ -34,7 +34,7 @@ class H8TensorParallelTests(unittest.TestCase):
             for ignored in ("MAX_NUM_BATCHED_TOKENS", "MAX_NUM_SEQS", "ROUTER_POLICY"):
                 self.assertNotIn(ignored + "=", report)
 
-            for name, budget in (("H8.1", 4096), ("H8.2", 8192)):
+            for name, budget in (("H8.1", 4096), ("H8.2", 8192), ("H8.6", 1024)):
                 config = config_for(name)
                 with self.assertRaisesRegex(RuntimeError, "requested max_num_batched_tokens"):
                     profiled_launch(launch, config)
@@ -124,7 +124,8 @@ class H8TensorParallelTests(unittest.TestCase):
             curl.chmod(0o755)
             cases = {"H7.3": [], "H8.1": ["--max-num-batched-tokens", "4096"],
                      "H8.2": ["--max-num-batched-tokens", "8192"], "H8.3": [], "H8.4": [],
-                     "H8.5a": ["--attention-backend", "FLEX_ATTENTION"], "H8.5b": []}
+                     "H8.5a": ["--attention-backend", "FLEX_ATTENTION"], "H8.5b": [],
+                     "H8.6": ["--max-num-batched-tokens", "1024"]}
             for name, extra in cases.items():
                 with self.subTest(name=name):
                     config = config_for(name)
