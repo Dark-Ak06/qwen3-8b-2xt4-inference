@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 import csv
 from datetime import datetime, timezone
 import hashlib
+from importlib.util import find_spec
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ from scripts.notebook_venv import ensure_venv
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE_CONSTRAINTS = ROOT / "configs/locks/h4.7.txt"
 FULL = "S3,S1,S2,S4"
+STARTUP_LIMIT_SECONDS = 840
 SCENARIOS = tuple(FULL.split(","))
 EXPERIMENT_ENV = {
     "gpu_mem_util": "GPU_MEM_UTIL",
@@ -67,6 +69,7 @@ SECRET = re.compile(rb"(?i)(?:github_pat_[\w]{30,}|gh[pousr]_[\w]{30,}|hf_[\w]{3
                     rb"(?:Authorization:\s*Bearer\s+|[?&](?:token|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^\s\"'&]+)")
 ARTIFACTS = {
     "active.env", "baseline.json", "benchmark_driver.log", "checkpoint.log", "checkpoint_path.txt",
+    "checkpoint_prefetch.log", "startup_failure.log",
     "cleanup.json", "dependencies.log", "dependency_check.log", "diagnostic_report.md", "diagnostic_summary.json",
     "environment.json", "experiment_comparison.csv", "git_commit.txt", "gpu_monitor.log", "gpu_summary.txt",
     "gpu_util.csv", "install.log", "installed_packages.log", "loadgen.log", "organizer_sha256.json",
@@ -228,6 +231,13 @@ def wait_for(predicate, server, seconds, message):
             pass
         time.sleep(1)
     raise TimeoutError(message)
+
+
+def startup_remaining(started):
+    remaining = STARTUP_LIMIT_SECONDS - (time.monotonic() - started)
+    if remaining < 1:
+        raise TimeoutError("The 14-minute managed startup deadline expired.")
+    return remaining
 
 
 def drained(backends=BACKENDS, router=ROUTER):
@@ -480,8 +490,10 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
     failure = None
     server = None
     started = None
+    bootstrap_started = None
     launch_status = None
     seconds_to_health = None
+    total_seconds_to_health = None
     rows = []
     quality_summary = None
     try:
@@ -501,6 +513,8 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
             raise RuntimeError(f"The scratch volume needs at least {minimum_space} GiB free for weights and packages.")
         requested = {"experiment": name, **config, "mode": mode, "selected_scenarios": scenarios,
                      "cold_compile": cold_compile}
+        if fp16_ngram:
+            requested["startup_budget_seconds"] = STARTUP_LIMIT_SECONDS
         if h8_control:
             requested["h8_control"] = True
         if fp16_ngram or config.get("w8a8_mode"):
@@ -515,7 +529,9 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
         env = {key: value for key, value in os.environ.items()
                if key not in keys | {"CONFIG_FILE", "PYTHON_BIN", "PYTHONPATH", "PYTHONHOME", "BASE_URL",
                                      "BACKENDS", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "VLLM_API_KEY", "PIP_CONSTRAINT",
-                                     "W8A8_MODE", "FP16_TP2_BASELINE_ARGS", "SERVING_ENV_FILE", *FP16_TP2_OVERRIDES.values()}
+                                     "W8A8_MODE", "FP16_TP2_BASELINE_ARGS", "SERVING_ENV_FILE",
+                                     "INSTALL_BENCHMARK_DEPS", "CHECKPOINT_PYTHON_BIN", "STARTUP_BUDGET_SECONDS",
+                                     *FP16_TP2_OVERRIDES.values()}
                and not key.startswith("ROUTER_")}
         env.update(HF_HOME=str(scratch / "hf-cache"), HF_HUB_DISABLE_IMPLICIT_TOKEN="1",
                    PIP_CACHE_DIR=str(scratch / "pip-cache"), XDG_CACHE_HOME=str(scratch / "cache"),
@@ -525,7 +541,13 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
             cache = scratch / "cold-compile" / output.name
             env.update(VLLM_CACHE_ROOT=str(cache), TORCHINDUCTOR_CACHE_DIR=str(cache / "torchinductor"),
                        TRITON_CACHE_DIR=str(cache / "triton"))
-        python = ensure_venv(scratch / "venv", output, env, run_logged)
+        bootstrap_started = time.monotonic()
+
+        def run_bootstrap(command, log, bootstrap_env, timeout):
+            limit = min(timeout, startup_remaining(bootstrap_started)) if fp16_ngram else timeout
+            run_logged(command, log, bootstrap_env, limit)
+
+        python = ensure_venv(scratch / "venv", output, env, run_bootstrap)
         if reference_dependencies:
             env["PIP_CONSTRAINT"] = str(REFERENCE_CONSTRAINTS)
         env.update(PATH=str(python.parent) + os.pathsep + env["PATH"], PYTHON_BIN=str(python),
@@ -536,12 +558,20 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
         if direct:
             env.update(REPLICA_COUNT="1")
         if fp16_ngram:
-            env.update(QUANT="none", TENSOR_PARALLEL_SIZE="2", FP16_TP2_BASELINE_ARGS="1")
+            env.update(QUANT="none", TENSOR_PARALLEL_SIZE="2", FP16_TP2_BASELINE_ARGS="1",
+                       HF_HUB_CACHE=str(scratch / "hf-cache" / "hub"))
+            if find_spec("huggingface_hub") is not None:
+                env["CHECKPOINT_PYTHON_BIN"] = sys.executable
             env.update({variable: str(config[field]) for field, variable in FP16_TP2_OVERRIDES.items() if field in config})
         if config.get("disable_prefix_caching"):
             env["ENABLE_PREFIX_CACHING"] = "false"
         env.update({variable: str(config[field]) for field, variable in EXPERIMENT_ENV.items() if field in config})
-        run_logged([python, "-m", "pip", "install", "wrapt", "pyarrow"], output / "dependencies.log", env, 240)
+        if original_fp16:
+            run_logged([python, "-m", "pip", "install", "wrapt", "pyarrow"], output / "dependencies.log", env, 240)
+        else:
+            env["INSTALL_BENCHMARK_DEPS"] = "1"
+        if fp16_ngram:
+            env["STARTUP_BUDGET_SECONDS"] = str(int(startup_remaining(bootstrap_started)))
         started = time.monotonic()
         if original_fp16:
             model = str(scratch.resolve() / "fp16-models" / "Qwen3-8B")
@@ -552,9 +582,11 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
             server = spawn(["bash", "organizers/serve_baseline.sh"], launch / "replica_0.log", env)
         else:
             server = spawn(["bash", "scripts/start.sh"], launch / "startup.log", env)
-        wait_for(lambda: get(ROUTER + "/health") is not None, server, 1200 if original_fp16 else 900,
-                 "Startup health deadline expired")
-        seconds_to_health = time.monotonic() - started
+        health_timeout = startup_remaining(bootstrap_started) if fp16_ngram else 1200 if original_fp16 else 900
+        wait_for(lambda: get(ROUTER + "/health") is not None, server, health_timeout, "Startup health deadline expired")
+        reached_health = time.monotonic()
+        seconds_to_health = reached_health - started
+        total_seconds_to_health = reached_health - bootstrap_started
         ready = gpu_state()
         router = json.loads(get(router_url + "/stats")) if router_url else {}
         policy = router.get("policy")
@@ -566,7 +598,8 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
         estimator = router.get("estimator", "legacy")
         if estimator != config.get("router_estimator", "legacy"):
             raise RuntimeError("Router did not apply the requested workload estimator.")
-        launch_status = {"seconds_to_health": seconds_to_health, "gpus": ready,
+        launch_status = {"seconds_to_health": seconds_to_health, "total_seconds_to_health": total_seconds_to_health,
+                         "gpus": ready,
                          "router_policy": policy, "router_adaptive": adaptive,
                          "router_estimator": estimator if router_url else None,
                          "profiles": profiled_launch(launch, config)}
@@ -632,6 +665,7 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
                    "quality": quality_summary, "rows": rows}
         if seconds_to_health is not None:
             summary["seconds_to_health"] = seconds_to_health
+            summary["total_seconds_to_health"] = total_seconds_to_health
         if launch_status is not None:
             summary["kv_capacity_tokens"] = [profile["kv_capacity_tokens"] for profile in launch_status["profiles"]]
         if failure is not None:
@@ -642,7 +676,8 @@ def experiment(name, output, scratch, scenario=None, full=False, quality_only=Fa
         if failure is not None:
             report.append(str(failure))
         if seconds_to_health is not None:
-            report.append(f"- Startup to health {seconds_to_health:.1f} s.")
+            report.append(f"- Launcher to health {seconds_to_health:.1f} s. "
+                          f"Environment bootstrap through health {total_seconds_to_health:.1f} s.")
         if launch_status is not None:
             report.append(f"- KV capacity by engine {summary['kv_capacity_tokens']} tokens.")
         for row in rows:

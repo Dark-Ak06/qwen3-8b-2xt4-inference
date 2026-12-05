@@ -10,6 +10,12 @@ fail() {
     exit 1
 }
 
+if [[ -n ${STARTUP_BUDGET_SECONDS:-} ]]; then
+    [[ $STARTUP_BUDGET_SECONDS =~ ^[1-9][0-9]{0,2}$ ]] && ((STARTUP_BUDGET_SECONDS <= deadline)) \
+        || fail 'Startup budget must be between 1 and 840 seconds.'
+    deadline=$STARTUP_BUDGET_SECONDS
+fi
+
 set -a
 source configs/default.env
 if [[ -n ${CONFIG_FILE:-} ]]; then
@@ -113,11 +119,24 @@ PY
 pids=()
 replica_logs=()
 stage_pid=
+prefetch_pid=
 cleanup_services=1
 finish() {
     local status=$? pid log
+    if ((status != 0 && ${#pids[@]})); then
+        {
+            df -h /dev/shm || true
+            if [[ -r /sys/fs/cgroup/memory.events ]]; then
+                cat /sys/fs/cgroup/memory.events
+            fi
+            for log in "${replica_logs[@]}"; do
+                printf '\nLast lines of %s\n' "$log"
+                tail -n 25 "$log" || true
+            done
+        } >"$START_LOG_DIR/startup_failure.log" 2>&1
+    fi
     if ((cleanup_services)); then
-        local groups=(${stage_pid:+"$stage_pid"} "${pids[@]}")
+        local groups=(${stage_pid:+"$stage_pid"} ${prefetch_pid:+"$prefetch_pid"} "${pids[@]}")
         for pid in "${groups[@]}"; do
             kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
         done
@@ -144,6 +163,7 @@ run_startup_stage() {
     local name=$1 stdout_log=$2 stderr_log=$3 status=0 remaining=$((deadline - SECONDS))
     shift 3
     ((remaining > 0)) || fail "The 14-minute startup deadline expired before $name."
+    printf 'Startup stage %s started at %ss\n' "$name" "$SECONDS"
     if [[ $stdout_log == "$stderr_log" ]]; then
         setsid timeout --kill-after=1s "${remaining}s" "$@" </dev/null 9>&- >"$stdout_log" 2>&1 &
     else
@@ -152,21 +172,19 @@ run_startup_stage() {
     stage_pid=$!
     wait "$stage_pid" || status=$?
     case "$status" in
-        0) stage_pid= ;;
+        0) stage_pid=; printf 'Startup stage %s completed at %ss\n' "$name" "$SECONDS" ;;
         124|137) fail "The 14-minute startup deadline expired during $name." ;;
         *) fail "$name exited with status $status. See $START_LOG_DIR." ;;
     esac
 }
 
-pip_args=(--disable-pip-version-check "vllm==$VLLM_VERSION" 'aiohttp>=3.9' uvloop)
-if [[ -n $WHEELS_DIR && -d $WHEELS_DIR ]]; then
-    pip_args+=(--no-index --find-links "$WHEELS_DIR")
-    printf 'Installing from %s\n' "$WHEELS_DIR"
-else
-    printf 'Installing from package indexes\n'
+dependency_args=("$VLLM_VERSION")
+if [[ ${INSTALL_BENCHMARK_DEPS:-0} == 1 ]]; then
+    dependency_args+=(--benchmark)
 fi
-run_startup_stage 'package installation' "$START_LOG_DIR/install.log" "$START_LOG_DIR/install.log" \
-    "$python" -m pip install "${pip_args[@]}"
+if [[ -n $WHEELS_DIR && -d $WHEELS_DIR ]]; then
+    dependency_args+=(--wheels-dir "$WHEELS_DIR")
+fi
 
 checkpoint_args=("$QUANT")
 if [[ -n $MODEL_DIR ]]; then
@@ -187,11 +205,44 @@ if [[ ${FP16_TP2_BASELINE_ARGS:-0} == 1 ]]; then
         engine_overrides+=(--attention-backend "$FP16_TP2_ATTENTION_BACKEND")
     fi
     checkpoint_args+=(--pinned-fp16)
+
+    # Bound only the startup compiler pool. Keep the warmup workload and
+    # graph capture intact, including on a warm AOT cache.
+    warmup_threads=$(( $(nproc) / TENSOR_PARALLEL_SIZE ))
+    ((warmup_threads >= 1)) || warmup_threads=1
+    ((warmup_threads <= 4)) || warmup_threads=4
+    export VLLM_TRITON_JIT_WARMUP_NUM_THREADS=$warmup_threads
+    printf 'Triton startup compiler threads per rank: %s\n' "$warmup_threads"
+
+    if [[ -n ${CHECKPOINT_PYTHON_BIN:-} && -z $MODEL_DIR ]]; then
+        remaining=$((deadline - SECONDS))
+        ((remaining > 0)) || fail "The 14-minute startup deadline expired before checkpoint preparation."
+        printf 'Startup stage FP16 checkpoint prefetch started at %ss\n' "$SECONDS"
+        setsid timeout --kill-after=1s "${remaining}s" "$CHECKPOINT_PYTHON_BIN" scripts/checkpoint.py \
+            "${checkpoint_args[@]}" </dev/null 9>&- >"$START_LOG_DIR/checkpoint_path.txt" \
+            2>"$START_LOG_DIR/checkpoint_prefetch.log" &
+        prefetch_pid=$!
+    fi
 fi
-run_startup_stage 'checkpoint preparation' "$START_LOG_DIR/checkpoint_path.txt" "$START_LOG_DIR/checkpoint.log" \
-    "$python" scripts/checkpoint.py "${checkpoint_args[@]}"
+run_startup_stage 'package setup' "$START_LOG_DIR/install.log" "$START_LOG_DIR/install.log" \
+    "$python" scripts/startup_dependencies.py "${dependency_args[@]}"
+checkpoint_ready=0
+if [[ -n $prefetch_pid ]]; then
+    if wait "$prefetch_pid"; then
+        checkpoint_ready=1
+        printf 'Startup stage FP16 checkpoint prefetch ready by %ss\n' "$SECONDS"
+    else
+        printf 'FP16 checkpoint prefetch failed. Retrying with the serving environment.\n' >&2
+    fi
+    prefetch_pid=
+fi
+if (( ! checkpoint_ready )); then
+    run_startup_stage 'checkpoint preparation' "$START_LOG_DIR/checkpoint_path.txt" "$START_LOG_DIR/checkpoint.log" \
+        "$python" scripts/checkpoint.py "${checkpoint_args[@]}"
+fi
 IFS= read -r MODEL_DIR < "$START_LOG_DIR/checkpoint_path.txt" || fail 'Checkpoint path unavailable.'
 export MODEL_DIR
+printf 'Startup stage model initialization started at %ss\n' "$SECONDS"
 
 for ((id = 0; id < REPLICA_COUNT; id++)); do
     log="$START_LOG_DIR/replica_$id.log"

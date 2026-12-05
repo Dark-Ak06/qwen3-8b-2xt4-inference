@@ -109,7 +109,8 @@ class H8TensorParallelTests(unittest.TestCase):
                 "    if pathlib.Path('/proc/self/fd/9').exists():\n"
                 "        os.close(9)\n"
                 "    pathlib.Path(os.environ['TEST_ARGS']).write_text(json.dumps({"
-                "'args': sys.argv[1:], 'pcie': os.getenv('VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC')}))\n"
+                "'args': sys.argv[1:], 'pcie': os.getenv('VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC'), "
+                "'warmup_threads': os.getenv('VLLM_TRITON_JIT_WARMUP_NUM_THREADS')}))\n"
                 "    time.sleep(2)\n",
                 encoding="utf-8",
             )
@@ -131,8 +132,18 @@ class H8TensorParallelTests(unittest.TestCase):
                            "NGRAM_TOKENS": str(config["ngram_tokens"])}
                     env.update({variable: str(config[key]) for key, variable in FP16_TP2_OVERRIDES.items()
                                 if key in config})
-                    subprocess.run(["bash", "scripts/start.sh"], cwd=root, env=env,
-                                   check=True, capture_output=True, timeout=10)
+                    if name == "H7.3":
+                        env["CHECKPOINT_PYTHON_BIN"] = str(python)
+                    if name == "H8.1":
+                        env["CHECKPOINT_PYTHON_BIN"] = "/bin/false"
+                    run = subprocess.run(["bash", "scripts/start.sh"], cwd=root, env=env,
+                                         check=True, capture_output=True, text=True, timeout=10)
+                    if name == "H7.3":
+                        self.assertIn("FP16 checkpoint prefetch ready", run.stdout)
+                        self.assertNotIn("checkpoint preparation started", run.stdout)
+                    if name == "H8.1":
+                        self.assertIn("prefetch failed", run.stderr)
+                        self.assertIn("checkpoint preparation completed", run.stdout)
                     actual = json.loads(received.read_text(encoding="utf-8"))
                     args = actual["args"]
                     spec = args.index("--speculative-config")
@@ -142,5 +153,6 @@ class H8TensorParallelTests(unittest.TestCase):
                     })
                     self.assertEqual(args[spec + 2:], extra)
                     self.assertEqual(actual["pcie"], "1" if name == "H8.5b" else None)
+                    self.assertIn(int(actual["warmup_threads"]), range(1, 5))
                     self.assertNotIn("--max-num-seqs", args)
                     self.assertNotIn("--max-model-len", args)

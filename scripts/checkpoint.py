@@ -5,6 +5,7 @@ import re
 import shutil
 import sys
 from tempfile import TemporaryDirectory
+from time import monotonic
 
 
 AWQ_REPO = "Qwen/Qwen3-8B-AWQ"
@@ -19,6 +20,8 @@ W8A8_MODES = ("all-linear", "mlp-only")
 ATTENTION_WEIGHTS = re.compile(r"model\.layers\.\d+\.self_attn\.(q|k|v|o)_proj\.weight")
 MLP_WEIGHTS = re.compile(r"model\.layers\.\d+\.mlp\.(gate|up|down)_proj\.weight")
 WEIGHT_INDEX = "model.safetensors.index.json"
+FP16_METADATA = ("config.json", "generation_config.json", "tokenizer.json",
+                 "tokenizer_config.json", "vocab.json", "merges.txt")
 
 
 def w8a8_config(mode):
@@ -118,13 +121,36 @@ def derive_w8a8(source: Path, destination: Path, mode: str) -> None:
     ) + "\n", encoding="utf-8")
 
 
+def complete_fp16_snapshot(path):
+    try:
+        index = json.loads((path / WEIGHT_INDEX).read_text(encoding="utf-8"))
+        weights = index["weight_map"]
+        if not isinstance(weights, dict):
+            return False
+        shards = set(weights.values())
+        if not shards or any(not re.fullmatch(r"model-\d{5}-of-\d{5}\.safetensors", name) for name in shards):
+            return False
+        sizes = [(path / name).stat().st_size for name in shards]
+        return (all(size > 0 for size in sizes) and 0 < index["metadata"]["total_size"] <= sum(sizes)
+                and all((path / name).stat().st_size > 0 for name in FP16_METADATA))
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+
+
 def resolve_fp16(w8a8_mode):
     from huggingface_hub import constants, snapshot_download
 
     patterns = ["*.json", "*.safetensors", "*.txt", "tokenizer*", "*.model", "LICENSE", "README.md"]
     print(f"Using {FP16_REPO} at {FP16_REVISION}", file=sys.stderr)
     if not w8a8_mode:
-        return Path(snapshot_download(FP16_REPO, revision=FP16_REVISION, token=False, allow_patterns=patterns))
+        cached = Path(constants.HF_HUB_CACHE) / "models--Qwen--Qwen3-8B" / "snapshots" / FP16_REVISION
+        if complete_fp16_snapshot(cached):
+            print("Reusing complete pinned FP16 snapshot without a Hub request.", file=sys.stderr)
+            return cached
+        path = Path(snapshot_download(FP16_REPO, revision=FP16_REVISION, token=False, allow_patterns=patterns))
+        if not complete_fp16_snapshot(path):
+            raise ValueError("The pinned FP16 snapshot is missing checkpoint files or bytes.")
+        return path
 
     cache = Path(constants.HF_HOME) / "derived"
     cache.mkdir(parents=True, exist_ok=True)
@@ -152,6 +178,7 @@ def main() -> None:
     parser.add_argument("--w8a8-mode", choices=W8A8_MODES)
     args = parser.parse_args()
     path = args.path
+    started = monotonic()
     try:
         if args.pinned_fp16 or args.w8a8_mode:
             expected = "compressed-tensors" if args.w8a8_mode else "none"
@@ -174,6 +201,7 @@ def main() -> None:
         check_checkpoint(path, args.method, args.w8a8_mode)
     except (OSError, ValueError) as exc:
         parser.exit(1, f"Checkpoint: {exc}\n")
+    print(f"Checkpoint resolution and validation took {monotonic() - started:.1f} s.", file=sys.stderr)
     print(path.resolve())
 
 

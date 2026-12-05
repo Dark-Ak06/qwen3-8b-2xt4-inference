@@ -1,6 +1,6 @@
 # Current state
 
-**Evidence snapshot, 2026-12-04.** H7.3 is the current FP16 TP2 control. Start H8 from the latest checkout of [GitHub main](https://github.com/Dark-Ak06/qwen3-8b-2xt4-inference/tree/main).
+**Evidence snapshot, 2026-12-05.** H7.3 remains the FP16 TP2 control. Four H8-phase screens are indexed. In matched S2, H7.3 achieved 3.50 good/min versus 3.20 for H8.1 and 3.30 for H8.2. The two reported startup timeouts have no available diagnostic ZIPs. Use the latest checkout for the startup fixes and phase logs. [H8 startup and screening evidence](experiments/H8_startup_diagnostics.md)
 
 **H7.3 recovered Quality and needs a performance margin.** It scored **+19.85127** against the published baseline with **228/300 Quality** in the full run. S1–S4 goodput was **64.75 / 3.20 / 4.00 / 57.50** good/min. H7.1 and H7.2 scored 218/300 and 220/300 in Quality-only runs. [Verified H7 results](experiments/H7_diagnostic_report.md)
 
