@@ -105,12 +105,16 @@ class H8TensorParallelTests(unittest.TestCase):
                 "    sys.stdin.read()\n"
                 "elif sys.argv[1] == 'scripts/checkpoint.py':\n"
                 "    print('/test/model')\n"
+                "elif sys.argv[1] == 'scripts/cuda_driver.py':\n"
+                "    assert os.environ['CUDA_VISIBLE_DEVICES'] == '0,1'\n"
+                "    print('/test/cuda-link')\n"
                 "elif 'vllm.entrypoints.cli.main' in sys.argv:\n"
                 "    if pathlib.Path('/proc/self/fd/9').exists():\n"
                 "        os.close(9)\n"
                 "    pathlib.Path(os.environ['TEST_ARGS']).write_text(json.dumps({"
                 "'args': sys.argv[1:], 'pcie': os.getenv('VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC'), "
-                "'warmup_threads': os.getenv('VLLM_TRITON_JIT_WARMUP_NUM_THREADS')}))\n"
+                "'warmup_threads': os.getenv('VLLM_TRITON_JIT_WARMUP_NUM_THREADS'), "
+                "'link_flags': os.getenv('FLASHINFER_EXTRA_LDFLAGS'), 'runtime_path': os.getenv('LD_LIBRARY_PATH')}))\n"
                 "    time.sleep(2)\n",
                 encoding="utf-8",
             )
@@ -129,6 +133,7 @@ class H8TensorParallelTests(unittest.TestCase):
                     env = {"PATH": str(root) + os.pathsep + os.environ["PATH"], "PYTHON_BIN": str(python),
                            "FP16_TP2_BASELINE_ARGS": "1", "QUANT": "none", "REPLICA_COUNT": "1",
                            "TENSOR_PARALLEL_SIZE": "2", "GPU_DEVICES": "0,1", "TEST_ARGS": str(received),
+                           "FLASHINFER_EXTRA_LDFLAGS": "-Wl,--as-needed", "LD_LIBRARY_PATH": "/test/runtime-libraries",
                            "NGRAM_TOKENS": str(config["ngram_tokens"])}
                     env.update({variable: str(config[key]) for key, variable in FP16_TP2_OVERRIDES.items()
                                 if key in config})
@@ -153,6 +158,9 @@ class H8TensorParallelTests(unittest.TestCase):
                     })
                     self.assertEqual(args[spec + 2:], extra)
                     self.assertEqual(actual["pcie"], "1" if name == "H8.5b" else None)
+                    expected_flags = "-L/test/cuda-link -Wl,--as-needed" if name == "H8.5b" else "-Wl,--as-needed"
+                    self.assertEqual(actual["link_flags"], expected_flags)
+                    self.assertEqual(actual["runtime_path"], "/test/runtime-libraries")
                     self.assertIn(int(actual["warmup_threads"]), range(1, 5))
                     self.assertNotIn("--max-num-seqs", args)
                     self.assertNotIn("--max-model-len", args)

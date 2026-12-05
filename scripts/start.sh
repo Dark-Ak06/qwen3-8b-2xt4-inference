@@ -224,6 +224,13 @@ if [[ ${FP16_TP2_BASELINE_ARGS:-0} == 1 ]]; then
         prefetch_pid=$!
     fi
 fi
+if [[ ${FP16_TP2_BASELINE_ARGS:-0} == 1 && ${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-0} == 1 ]]; then
+    run_startup_stage 'CUDA driver link setup' "$START_LOG_DIR/cuda_link_dir.txt" "$START_LOG_DIR/cuda_driver.log" \
+        env CUDA_VISIBLE_DEVICES="${gpu_devices[0]},${gpu_devices[1]}" \
+        "$python" scripts/cuda_driver.py "${VLLM_CACHE_ROOT:-$START_LOG_DIR}"
+    IFS= read -r cuda_link_dir <"$START_LOG_DIR/cuda_link_dir.txt" || fail 'CUDA driver link directory unavailable.'
+    export FLASHINFER_EXTRA_LDFLAGS="-L$cuda_link_dir${FLASHINFER_EXTRA_LDFLAGS:+ $FLASHINFER_EXTRA_LDFLAGS}"
+fi
 run_startup_stage 'package setup' "$START_LOG_DIR/install.log" "$START_LOG_DIR/install.log" \
     "$python" scripts/startup_dependencies.py "${dependency_args[@]}"
 checkpoint_ready=0

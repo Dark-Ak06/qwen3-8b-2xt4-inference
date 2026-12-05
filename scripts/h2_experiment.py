@@ -69,7 +69,7 @@ SECRET = re.compile(rb"(?i)(?:github_pat_[\w]{30,}|gh[pousr]_[\w]{30,}|hf_[\w]{3
                     rb"(?:Authorization:\s*Bearer\s+|[?&](?:token|signature|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=)[^\s\"'&]+)")
 ARTIFACTS = {
     "active.env", "baseline.json", "benchmark_driver.log", "checkpoint.log", "checkpoint_path.txt",
-    "checkpoint_prefetch.log", "startup_failure.log",
+    "checkpoint_prefetch.log", "startup_failure.log", "cuda_driver.log",
     "cleanup.json", "dependencies.log", "dependency_check.log", "diagnostic_report.md", "diagnostic_summary.json",
     "environment.json", "experiment_comparison.csv", "git_commit.txt", "gpu_monitor.log", "gpu_summary.txt",
     "gpu_util.csv", "install.log", "installed_packages.log", "loadgen.log", "organizer_sha256.json",
